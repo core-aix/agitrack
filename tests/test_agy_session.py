@@ -468,3 +468,100 @@ def test_share_import_and_cap_roundtrip(tmp_path, monkeypatch):
     assert new_id != sid
     assert agy.import_shared_session(repo, sid, raw, as_id=new_id) is True
     assert agy.has_imported_session(repo, new_id) is True
+
+
+def test_background_task_not_fully_idle_does_not_block_completed_turn(tmp_path, monkeypatch):
+    """A background shell task (e.g. `gh run watch`) sets `not_fully_idle=1` while `status` is
+    already `CASCADE_RUN_STATUS_IDLE`. Completed turns must still be marked complete so the
+    background tracker records them without waiting for the shell task to exit."""
+    home = tmp_path / "agy-home"
+    home.mkdir()
+    monkeypatch.setenv("AGY_HOME", str(home))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    con = _init_summaries_db(home)
+    cid = "55555555-5555-5555-5555-555555555555"
+    _add_summary(con, cid, repo, status="CASCADE_RUN_STATUS_IDLE", not_fully_idle=1)
+    _write_transcript(
+        home,
+        cid,
+        [
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-11-28T22:00:00Z",
+                "content": "<USER_REQUEST>\nPush and watch CI\n</USER_REQUEST>",
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-11-28T22:00:05Z",
+                "model": "gemini-4-neon-high",
+                "input_tokens": 200,
+                "output_tokens": 20,
+                "content": "Pushed; watching CI in the background.",
+            },
+        ],
+    )
+
+    exported = agy.export_session(repo, cid)
+    assert exported is not None
+    assert len(exported.turns) == 1
+    assert exported.turns[0].complete is True
+
+
+def test_background_task_wakeup_after_completed_turn_opens_background_turn():
+    rows = [
+        {
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-11-28T22:00:00Z",
+            "content": "<USER_REQUEST>\nWatch CI\n</USER_REQUEST>",
+        },
+        {
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-11-28T22:00:05Z",
+            "model": "gemini-4-neon-high",
+            "input_tokens": 200,
+            "output_tokens": 20,
+            "content": "Watching CI.",
+        },
+        {
+            "step_index": 2,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-11-28T22:10:00Z",
+            "content": '<SYSTEM_MESSAGE>\n[Message] sender=conv/task-1 content=Task id "conv/task-1" finished with result: ok\n</SYSTEM_MESSAGE>',
+        },
+        {
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-11-28T22:10:05Z",
+            "model": "gemini-4-neon-high",
+            "input_tokens": 250,
+            "output_tokens": 15,
+            "content": "CI passed!",
+        },
+    ]
+    turns = agy.parse_rows(rows)
+    assert len(turns) == 2
+    assert turns[0].user_prompt == "Watch CI"
+    assert turns[0].assistant_message_id == "step-1"
+    assert turns[0].final_response == "Watching CI."
+    assert turns[1].user_prompt == "(background task completed)"
+    assert turns[1].assistant_message_id == "step-3"
+    assert turns[1].final_response == "CI passed!"
+    assert turns[1].complete is True

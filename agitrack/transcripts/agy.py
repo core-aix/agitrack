@@ -66,6 +66,12 @@ _SHELL_TOOLS = frozenset({"run_command"})
 _SUBAGENT_SPAWN_TOOLS = frozenset({"invoke_subagent"})
 _MCP_CALL_TOOLS = frozenset({"call_mcp_tool"})
 
+# Synthetic prompt label shared with Claude Code for a turn woken by a finished background task
+# (see transcripts/claude.py::BACKGROUND_PROMPT_LABELS and commit_engine._is_background_event).
+_BACKGROUND_TURN_LABEL = "(background task completed)"
+_BACKGROUND_TASK_MSG_RE = re.compile(
+    r"\[Message\].*?(?:Task id\b|finished|canceled|cancelled)", re.DOTALL | re.IGNORECASE
+)
 # Cap on the programmatic-session marker list we keep in aGiTrack's own config dir.
 _MAX_PROGRAMMATIC_IDS = 500
 
@@ -688,9 +694,25 @@ def parse_rows(
             current["ended_at"] = stamp
 
         if row_type == "SYSTEM_MESSAGE":
-            # System messages (e.g. SessionStart hook injections, subagent notifications)
-            # may reference child conversation ids when a subagent completes, but never count
-            # as user prompts or assistant replies.
+            # A background task finishing AFTER the agent already yielded its reply wakes the
+            # agent up without a user prompt. Open a background-event turn (using the shared
+            # `(background task completed)` label) so the previous turn's watermark stays stable
+            # and the dashboard's "show answer" threads the follow-up cleanly. A notification
+            # arriving mid-turn (while tool calls are still pending) stays part of the current turn.
+            raw_sys = row.get("content")
+            sys_content = raw_sys if isinstance(raw_sys, str) else ""
+            if (
+                current is not None
+                and current["agent_messages"]
+                and not current["pending_tool_calls"]
+                and _BACKGROUND_TASK_MSG_RE.search(sys_content)
+            ):
+                turns.append(finalize(current, is_last=False))
+                current = _new_turn(step_index, _BACKGROUND_TURN_LABEL, stamp, backend_version=backend_version)
+                if active_skills:
+                    current["skills"].extend(active_skills)
+                pending_read_paths.clear()
+                pending_subagent_results = 0
             continue
 
         if row_type == "PLANNER_RESPONSE":
@@ -1197,9 +1219,14 @@ def export_session_at(
     session_idle: bool | None = None
     if summary is not None:
         status = str(summary.get("status") or "").upper()
-        if status == "CASCADE_RUN_STATUS_IDLE" and not bool(summary.get("not_fully_idle")):
+        # Check ONLY `status`, NOT `not_fully_idle`: Antigravity sets `not_fully_idle = 1`
+        # whenever a background shell command (e.g. `gh run watch`, a dev server) is still
+        # open even after the turn itself has finished (`CASCADE_RUN_STATUS_IDLE`). Treating
+        # `not_fully_idle` as "turn in progress" stalled recording every completed turn for the
+        # entire lifetime of any background command.
+        if status == "CASCADE_RUN_STATUS_IDLE":
             session_idle = True
-        elif status == "CASCADE_RUN_STATUS_RUNNING" or bool(summary.get("not_fully_idle")):
+        elif status == "CASCADE_RUN_STATUS_RUNNING":
             session_idle = False
     extra_children = _child_ids_in_rows(rows)
     sub_work = (
