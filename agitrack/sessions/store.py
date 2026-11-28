@@ -183,6 +183,10 @@ def _transcript_is_readable(text: str, backend: str | None) -> bool:
             from agitrack.transcripts.codex import parse_exported_session as parse_codex
 
             return bool(parse_codex(text).turns)
+        if backend == "agy":
+            from agitrack.transcripts.agy import parse_exported_session as parse_agy
+
+            return bool(parse_agy(text).turns)
     except (json.JSONDecodeError, ValueError, TypeError, KeyError, AttributeError):
         return False
     return True

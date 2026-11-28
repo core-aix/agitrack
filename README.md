@@ -6,14 +6,14 @@
 
 aGiTrack stands for *agent + git tracking*. It's a command-line tool that runs an AI coding agent for you and turns each change the agent makes into a git commit automatically — with a record of what you asked, what the agent did, and how many tokens it used. You get a clean, reviewable git history of the AI's work without committing anything by hand.
 
-You can use **Claude (Claude Code)**, **Codex (OpenAI's Codex CLI)** or **OpenCode** as the AI agent — they're interchangeable, and every aGiTrack feature works the same way with any of them. Support for more agents is planned.
+You can use **Claude (Claude Code)**, **Codex (OpenAI's Codex CLI)**, **Google Antigravity (`agy`)**, or **OpenCode** as the AI agent: they're interchangeable, and every aGiTrack feature works the same way with any of them. Support for more agents is planned.
 
 
 ## Requirements
 
 aGiTrack runs on **macOS, Linux, and natively on Windows** (PowerShell / Windows Terminal — no WSL required; WSL still works too). It works in the common terminal apps (iTerm2, Apple Terminal, Alacritty, kitty, GNOME Terminal, Konsole, tmux, the VS Code terminal, and Windows Terminal); on a terminal that lacks some advanced features, it still works, just with fewer visual frills. On Windows it drives the agent through a pseudo-console (ConPTY); the sandbox that confines agent writes is macOS/Linux-only, so on Windows the agent runs unconfined (aGiTrack instead warns if the agent edits the base repo outside its worktree).
 
-You need **git** and at least one AI agent — [Claude Code](https://docs.claude.com/en/docs/claude-code), [Codex CLI](https://developers.openai.com/codex/cli) or [OpenCode](https://opencode.ai) — installed and on your `PATH`. The dashboard can also use the **GitHub CLI (`gh`)** to show each commit's author by their GitHub username: install it from [cli.github.com](https://cli.github.com) and run `gh auth login`. `gh` is optional — without it, the dashboard still works and just groups authors by email instead.
+You need **git** and at least one AI agent ([Claude Code](https://docs.claude.com/en/docs/claude-code), [Codex CLI](https://developers.openai.com/codex/cli), [Google Antigravity](https://antigravity.google), or [OpenCode](https://opencode.ai)) installed and on your `PATH`. The dashboard can also use the **GitHub CLI (`gh`)** to show each commit's author by their GitHub username: install it from [cli.github.com](https://cli.github.com) and run `gh auth login`. `gh` is optional: without it, the dashboard still works and just groups authors by email instead.
 
 ## Install
 
@@ -186,6 +186,7 @@ Choose the backend (also saved as the global default for future runs):
 ```bash
 agitrack --backend claude
 agitrack --backend codex
+agitrack --backend agy
 agitrack --backend opencode
 ```
 

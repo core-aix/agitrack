@@ -501,7 +501,7 @@ flowchart TD
   snew --> mode3["See Worktrees vs no-worktree"]
   sswitch --> scopy["See After the turn: copy worktree-only files"]
 
-  backend -->|No arg, picker| bpick[/"Pick claude, codex or opencode"/]
+  backend -->|No arg, picker| bpick[/"Pick agy, claude, codex or opencode"/]
   bpick --> bswitch[["Save current backend's session, relaunch target backend, restore its last session, update global default"]]
 
   summ --> smm[/"Summarizer menu: Toggle (ON/OFF) / Set model"/]
@@ -612,7 +612,7 @@ flowchart TD
 > (the apply + restart finish) — closing the terminal or quitting VS Code mid-upgrade can no
 > longer strand the package half-removed.
 
-> Distinct from the **backend agent** (Claude / Codex / OpenCode) updating itself: that runs
+> Distinct from the **backend agent** (Google Antigravity / Claude / Codex / OpenCode) updating itself: that runs
 > inside the agent TUI, and the sandbox is built to keep the agent's own install dirs
 > writable so it always works. See `agitrack/proxy/sandbox.py`.
 
@@ -905,7 +905,7 @@ what my past coding-agent sessions did here."
 
 ```mermaid
 flowchart TD
-  bt["agitrack --backtrace [text|html|stop|status|commit]"] --> disc[["Discover every Claude/Codex/OpenCode session whose recorded cwd is this directory (or a subdirectory)"]]
+  bt["agitrack --backtrace [text|html|stop|status|commit]"] --> disc[["Discover every Antigravity/Claude/Codex/OpenCode session whose recorded cwd is this directory (or a subdirectory)"]]
   disc --> exp[["Export each session; recover every turn's file edits from the tool calls — the editing tools (Edit/Write/MultiEdit, apply_patch) AND the shell (heredocs, inline Python, sed -i, echo, mv/rm)"]]
   exp --> map[["Map each turn → a virtual commit: model, tokens, timings, per-file diff, and the user↔agent trace (final response only, exactly as a real aGiTrack commit)"]]
   map --> mode{mode}

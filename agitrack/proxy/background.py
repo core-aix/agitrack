@@ -1079,21 +1079,25 @@ def _autostart_daemon_args(repo: GitRepo) -> list[str] | None:
     return ["--manual-commits" if manual else "--auto-commit", "--backend", backend_name]
 
 
-def autostart_on_agent_hook(cwd: Path | None = None) -> int:
+def autostart_on_agent_hook(cwd: Path | None = None, *, agy_format: bool = False) -> int:
     """The hook entry point: find the repository around ``cwd`` and hand off.
 
     Split from :func:`autostart_on_agent_session` so the discovery — which fails, loudly and
     normally, in every directory that is not a git repository — is the caller's whole error
     surface, and so the CLI does not have to import ``GitRepo`` into a function that already
     has one by that name."""
+    from agitrack.backends.agy_settings import is_internal_call
+
+    if is_internal_call():
+        return 0
     try:
         repo = GitRepo.discover(Path(cwd) if cwd else Path.cwd())
     except Exception:
         return 0  # a directory aGiTrack has never heard of is not an error
-    return autostart_on_agent_session(repo)
+    return autostart_on_agent_session(repo, agy_format=agy_format)
 
 
-def autostart_on_agent_session(repo: GitRepo) -> int:
+def autostart_on_agent_session(repo: GitRepo, *, agy_format: bool = False) -> int:
     """Entry point of the backends' SESSION-START hooks (``agitrack --autostart-on-agent``).
 
     WHY, ON TOP OF THE TURN-END HOOK. Auto-start could previously only react to work that had
@@ -1125,9 +1129,14 @@ def autostart_on_agent_session(repo: GitRepo) -> int:
         return 0
     if started:
         try:
-            from agitrack.backends.claude_settings import print_session_note
+            if agy_format:
+                from agitrack.backends.agy_settings import print_session_note as print_agy_note
 
-            print_session_note(cwd=repo.repo, tracker_known_running=True)
+                print_agy_note(cwd=repo.repo, tracker_known_running=True)
+            else:
+                from agitrack.backends.claude_settings import print_session_note
+
+                print_session_note(cwd=repo.repo, tracker_known_running=True)
         except Exception:
             pass
     return 0

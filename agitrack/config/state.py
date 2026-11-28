@@ -46,6 +46,7 @@ _EXCLUDE_LINES = (
     ".claude/settings.local.json",
     ".codex/hooks.json",
     ".opencode/plugin/agitrack-autostart.js",
+    ".agents/hooks.json",
 )
 
 

@@ -269,6 +269,14 @@ def candidates(root: str, *, since: float, exclude_cwd: str | None = None, full:
                 found.append(Candidate("opencode", ref.id, directory, None, ref.updated))
     except Exception:
         pass
+    try:
+        from agitrack.transcripts import agy
+
+        for ref, cwd, path in agy.recent_sessions(since):
+            if _real(cwd) != root and (_related(cwd, root) or _mentions(path, root)):
+                found.append(Candidate("agy", ref.id, cwd, path, ref.updated))
+    except Exception:
+        pass
     return found
 
 
@@ -287,6 +295,12 @@ def export_candidate(candidate: Candidate) -> ExportedSession | None:
             from agitrack.transcripts import opencode
 
             return opencode.export_session(Path(candidate.cwd), candidate.session_id, collect_edits=True)
+        if candidate.backend == "agy":
+            from agitrack.transcripts import agy
+
+            if candidate.path is not None:
+                return agy.export_session_at(candidate.path, collect_edits=True, repo=Path(candidate.cwd))
+            return agy.export_session(Path(candidate.cwd), candidate.session_id, collect_edits=True)
     except Exception:
         return None
     return None

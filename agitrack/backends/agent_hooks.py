@@ -34,12 +34,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from agitrack.backends import claude_settings, codex_settings, opencode_settings
+from agitrack.backends import agy_settings, claude_settings, codex_settings, opencode_settings
 
 # The backends that can carry the commit-guidance note, and the module that installs it.
-_GUIDANCE_BACKENDS = {"claude": claude_settings, "codex": codex_settings}
+_GUIDANCE_BACKENDS = {"agy": agy_settings, "claude": claude_settings, "codex": codex_settings}
 # The backends that can start the tracker when a session opens.
-_AUTOSTART_BACKENDS = {"claude": claude_settings, "codex": codex_settings, "opencode": opencode_settings}
+_AUTOSTART_BACKENDS = {
+    "agy": agy_settings,
+    "claude": claude_settings,
+    "codex": codex_settings,
+    "opencode": opencode_settings,
+}
 
 
 def install_commit_guidance(repo: Path, backend: str | None, *, debug=None) -> bool:
@@ -91,6 +96,8 @@ def installed_autostart_backends(repo: Path) -> list[str]:
             armed.append("codex")
         if opencode_settings.hook_is_installed(repo):
             armed.append("opencode")
+        if agy_settings.hook_is_installed(repo, agy_settings.AGENT_AUTOSTART_HOOK):
+            armed.append("agy")
     except Exception:
         return armed
     return armed

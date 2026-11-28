@@ -28,7 +28,7 @@ import pytest
 from agitrack.backends import headless_backends
 from agitrack.backends.setup import _executable
 from agitrack.metrics import backtrace as bt
-from agitrack.transcripts import claude, codex, opencode
+from agitrack.transcripts import agy, claude, codex, opencode
 
 pytestmark = pytest.mark.live
 
@@ -36,7 +36,7 @@ _BACKENDS = headless_backends()
 
 # The parser module each backend's transcript is read by — the one whose `edits_from_shell`
 # has to be neutralised for the control run.
-_PARSER = {"claude": claude, "codex": codex, "opencode": opencode}
+_PARSER = {"agy": agy, "claude": claude, "codex": codex, "opencode": opencode}
 
 # Not the cheapest tier the other live tests use: this prompt has three dependent steps, and a
 # small model reliably does the first and stops — which fails as "the sed edit was not
@@ -44,7 +44,7 @@ _PARSER = {"claude": claude, "codex": codex, "opencode": opencode}
 # arbitrary providers, so no id is valid everywhere).
 # Codex also None: which ids an account may use changes (a ChatGPT login was refused a model
 # the API still lists), and only the CLI's own default is always one it accepts.
-_MODELS = {"claude": "claude-sonnet-5", "codex": None, "opencode": None}
+_MODELS = {"agy": None, "claude": "claude-sonnet-5", "codex": None, "opencode": None}
 
 _PROMPT = """Use ONLY your shell/terminal tool for every step. Do NOT use any file-editing tool
 (no Edit, Write, MultiEdit, apply_patch, str_replace).
@@ -65,10 +65,11 @@ Do ALL THREE steps. Before replying, run `cat calc.py` and check it shows all of
 Then reply with only the word FINISHED."""
 
 
-def _backend_or_skip(name, tmp_path):
+def _backend_or_skip(name, tmp_path, *, allow_shell: bool = False):
     if shutil.which(_executable(name)) is None:
         pytest.skip(f"{name} is not installed on this machine")
-    return _BACKENDS[name](tmp_path)
+    extra = ["--dangerously-skip-permissions"] if (allow_shell and name == "agy") else None
+    return _BACKENDS[name](tmp_path, backend_args=extra)
 
 
 def _patches_for(directory, path="calc.py"):
@@ -85,7 +86,7 @@ def _patches_for(directory, path="calc.py"):
 
 @pytest.mark.parametrize("backend_name", sorted(_BACKENDS))
 def test_shell_made_edits_reach_the_backtrace(backend_name, tmp_path, monkeypatch):
-    backend = _backend_or_skip(backend_name, tmp_path)
+    backend = _backend_or_skip(backend_name, tmp_path, allow_shell=True)
 
     result = backend.run(
         _PROMPT,

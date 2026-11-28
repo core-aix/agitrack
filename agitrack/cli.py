@@ -307,6 +307,7 @@ _MODE_OPTIONS = (
     "background_serve",
     "autostart_on_change",
     "claude_session_note",
+    "agy_session_note",
     "precommit_sync",
 )
 
@@ -763,6 +764,19 @@ def _dispatch(argv: list[str] | None = None) -> int:
         help=argparse.SUPPRESS,
     )
     parser.add_argument(
+        "--agy-session-note",
+        action="store_true",
+        # Internal: the body of the Google Antigravity SessionStart hook (backends/agy_settings.py).
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--agy-hook",
+        action="store_true",
+        # Internal: modifier passed alongside --autostart-on-agent from .agents/hooks.json so the
+        # session-note envelope is printed in Antigravity's injectSteps format.
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
         "--hub-serve",
         action="store_true",
         # Internal: the detached dashboard hub. ONE per user: it binds a single port and serves
@@ -906,12 +920,17 @@ def _dispatch(argv: list[str] | None = None) -> int:
 
         return print_session_note()
 
+    if args.agy_session_note:
+        from agitrack.backends.agy_settings import print_session_note as print_agy_note
+
+        return print_agy_note()
+
     # The session-start auto-start hook, answered just as early and for the same reasons: it
     # runs on EVERY session start in a tracked repo, so it must be cheap and must never prompt.
     if args.autostart_on_agent:
         from agitrack.proxy.background import autostart_on_agent_hook
 
-        return autostart_on_agent_hook()
+        return autostart_on_agent_hook(agy_format=args.agy_hook)
 
     # Print the version and exit. Kept simple and side-effect-free (no repo
     # discovery, no privacy prompt) so tools — e.g. the VSCode extension checking
@@ -1862,6 +1881,7 @@ def _dispatch(argv: list[str] | None = None) -> int:
 # can fight aGiTrack's own session handling. We warn but still forward — aGiTrack never
 # silently swallows the user's intent.
 _RESERVED_PASSTHROUGH = {
+    "agy": {"--conversation", "--resume", "-r", "--continue", "-c"},
     "claude": {"--session-id", "--resume", "-r", "--continue", "-c"},
     # codex resumes via a `resume <id>` SUBCOMMAND rather than a flag, so the reserved
     # entries are the subcommand plus the flags aGiTrack sets on the launch line: `-C`
@@ -2513,6 +2533,7 @@ def _maybe_prompt_background_hook(config: GlobalConfig, *, scripted: bool, backe
     # Where each backend's start-on-session-open hook is written. All three have one; only the
     # file differs, and naming the actual file is what lets the user go look at it.
     session_hook_file = {
+        "agy": "this repo's .agents/hooks.json",
         "claude": "this repo's .claude/settings.local.json",
         "codex": "this repo's .codex/hooks.json",
         "opencode": "this repo's .opencode/plugin/",

@@ -12,7 +12,7 @@ from agitrack.config import AgitrackState
 
 
 def test_available_backends_includes_every_registered_backend():
-    assert set(available_backends()) == {"opencode", "claude", "codex"}
+    assert set(available_backends()) == {"agy", "opencode", "claude", "codex"}
 
 
 def _label(name: str) -> str:
