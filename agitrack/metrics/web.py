@@ -1176,7 +1176,9 @@ def _repeated_reply(record: CommitStat, want: str) -> str:
     return ""
 
 
-def _later_reply(index: _ReplyIndex, record: CommitStat, prompt: str, own: str, running: bool) -> dict | None:
+def _later_reply(
+    index: _ReplyIndex, record: CommitStat, prompt: str, own: str, running: bool
+) -> tuple[dict, CommitStat, bool] | None:
     """The agent's reply to *prompt* from a LATER record of the same conversation. When its own
     record stopped with the turn still running (or holds no reply): the record of the turn's
     rest (it opens with the "continued from the previous commit" note), or a later record
@@ -1184,7 +1186,8 @@ def _later_reply(index: _ReplyIndex, record: CommitStat, prompt: str, own: str, 
     repeats the message with a DIFFERENT reply, which is how an older aGiTrack, writing no
     "still running" note, recorded the rest of a turn its mid-turn commit cut short (and how a
     follow-up queued during a turn gets its own answer in the next record).
-    ``{"text", "short", "sha"}`` of the commit holding it (a pending turn's own), or None."""
+    ``({"text", "short", "sha"}, the record, whether that reply ends the record's last turn)``,
+    the commit named being the one holding it (a pending turn's own), or None."""
     session = _session_of(record)
     position = index.position.get(id(record))
     if not session or position is None:
@@ -1202,8 +1205,66 @@ def _later_reply(index: _ReplyIndex, record: CommitStat, prompt: str, own: str, 
         if not reply or (not running and own and " ".join(reply.split()) == mine):
             continue
         holder = index.holder[k]
-        return {"text": reply, "short": holder.short, "sha": holder.sha}
+        _, sections = _trace_roles(later.message)
+        start = -1
+        if k in repeats:
+            start = next(
+                (
+                    j
+                    for j, (role, lines) in enumerate(sections)
+                    if role == "User" and " ".join(_strip_running_note("\n".join(lines)).split()) == want
+                ),
+                -1,
+            )
+        return {"text": reply, "short": holder.short, "sha": holder.sha}, later, _reply_is_last(sections, start)
     return None
+
+
+# The note a turn opened by a background event (a task the agent started finishing, a monitor
+# reporting) leads its trace with, in place of a user message.
+_EVENT_NOTE = "The agent was woken here by a background event"
+
+
+def _reply_is_last(sections: list[tuple[str, list[str]]], start: int) -> bool:
+    """Whether the agent's reply to the user section at *start* (-1: the record's opening words)
+    is the last thing in the record: no message follows it. Only then can a LATER record that the
+    agent opened itself, woken by a background event, still be part of that reply."""
+    replied = False
+    for role, lines in sections[start + 1 :]:
+        if role == "User" and replied:
+            return False
+        if role == "Agent" and _strip_running_note("\n".join(lines)).strip():
+            replied = True
+    return True
+
+
+def _event_replies(index: _ReplyIndex, record: CommitStat) -> list[dict]:
+    """What the agent went on to say, in later records of *record*'s conversation, with no
+    message in between: a turn ending "I'll report once CI finishes" is answered for real by the
+    turn the finished task wakes the agent for, which is recorded as its own record (opened by a
+    background event, not a message), so the reply shown stopped at the promise (seen live). Each
+    is ``{"text", "short", "sha"}``, oldest first, up to the next message the user sent."""
+    found: list[dict] = []
+    running = _record_facts(record.message)[1]
+    nxt = index.next_in_session(record)
+    while nxt is not None and len(found) < 20:
+        lead, sections = _trace_roles(nxt.message)
+        continued, nxt_running, _ = _record_facts(nxt.message)
+        event = (
+            bool(sections)
+            and sections[0][0] == "Agent"
+            and _EVENT_NOTE in " ".join(" ".join(lead).replace(">", " ").split())
+        )
+        if not (event or (running and continued and sections and sections[0][0] == "Agent")):
+            break
+        if text := _continued_reply(nxt):
+            holder = index.holder[index.position[id(nxt)]]
+            found.append({"text": text, "short": holder.short, "sha": holder.sha, "pending": holder.pending})
+        if not _reply_is_last(sections, -1):
+            break
+        running = nxt_running
+        nxt = index.next_in_session(nxt)
+    return found
 
 
 _ENDED_NOTE = "The turn ended without a final reply from the agent"
@@ -1249,10 +1310,19 @@ def _with_later_replies(entry: dict, stat: CommitStat, index_fn) -> dict:
             if not 0 <= sec < len(users):
                 continue
             own, running = _reply_after(sections, users[sec])
-            found = _later_reply(index_fn(), record, prompt, own, running)
-            if found:
+            later = _later_reply(index_fn(), record, prompt, own, running)
+            found = later[0] if later else None
+            if later:
                 turn.setdefault("later", {})[str(sec)] = found
-            elif not running:
+            # The reply ends where the agent stops for a background task and picks up again in a
+            # turn that task wakes it for: that turn's words belong to this reply too.
+            chain_from = (later[1], later[2]) if later else (record, _reply_is_last(sections, users[sec]))
+            if chain_from[1] and (events := _event_replies(index_fn(), chain_from[0])):
+                turn.setdefault("after_event", {})[str(sec)] = events
+                continue
+            if found:
+                continue
+            if not running:
                 # The record's last turn, ended by the backend before any final reply (an older
                 # record says nothing of it): the reply shown is only the agent's early words.
                 if last_reply is None:
@@ -3477,6 +3547,12 @@ function toggleAnswer(btn){
   const cutNote = trimmed
     ? `<div class="anote">this commit was made while the agent was still working, so this is only what it had said by then; the rest of the turn was recorded later, but its words were left out of that record (older than the trace age limit, or removed)</div>`
     : `<div class="anote">this commit was made while the agent was still working, so this is only what it had said by then; the rest of its reply is not recorded yet and will show here once a later commit records it</div>`;
+  // The agent stopped for a background task ("I'll report once CI finishes") and went on in the
+  // turn that task woke it for, recorded on its own: those words are this reply too.
+  const events = turn && turn.after_event ? turn.after_event[String(sec)] || [] : [];
+  const eventsHtml = events.map(ev => `<div class="alater"><div class="alabel">then, woken by a background task it had started, ${esc(who)} went on, ${ev.pending ? "in a turn not committed yet" : `in a later commit${ev.short ? ` <span class="tsha">${esc(ev.short)}</span>` : ""}`}</div>`+
+    `<div class="abody dmsg md">${md(ev.text)}</div></div>`).join("");
+  const resumed = events.length > 0;
   if(found && found.text){
     const others = found.before + found.after;
     const when = found.before && found.after ? "sent just before and after it"
@@ -3484,10 +3560,10 @@ function toggleAnswer(btn){
     const warn = others
       ? `<div class="awarn">answers this message together with ${others} other${others === 1 ? "" : "s"} ${when}, so it may not match this question exactly</div>`
       : "";
-    box.innerHTML = `<div class="alabel">${unfinished || ended ? `${who} had said so far` : `${who} replied`}</div>${warn}<div class="abody dmsg md">${md(found.text)}</div>` +
-      (laterHtml ? `<div class="alater">${laterHtml}</div>` : "") + (unfinished ? cutNote : endNote);
-  } else if(later){
-    box.innerHTML = laterHtml;
+    box.innerHTML = `<div class="alabel">${(unfinished || ended) && !resumed ? `${who} had said so far` : `${who} replied`}</div>${warn}<div class="abody dmsg md">${md(found.text)}</div>` +
+      (laterHtml ? `<div class="alater">${laterHtml}</div>` : "") + eventsHtml + (resumed ? "" : unfinished ? cutNote : endNote);
+  } else if(later || resumed){
+    box.innerHTML = laterHtml + eventsHtml;
   } else if(unfinished){
     box.innerHTML = cutNote;
   } else if(ended){

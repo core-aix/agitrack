@@ -3522,6 +3522,89 @@ def test_show_answer_finds_the_reply_a_later_commit_holds(tmp_path):
     assert "later" not in other  # a complete reply of its own needs no search
 
 
+def test_show_answer_goes_on_into_the_turn_a_background_task_woke_the_agent_for(tmp_path):
+    # Seen live: the agent committed mid-turn, ended the turn's rest with "I'll report once CI
+    # finishes", and gave its real final reply in the turn the finished CI watch woke it for. That
+    # turn is its own record, opened by a background event rather than a message, so the answer
+    # shown stopped at the promise. It goes on into that record now, up to the next message.
+    from agitrack.commits.message import TRACE_EVENT_ROLE, TRACE_NOTE_ROLE
+    from agitrack.metrics.web import log_page
+
+    def commit(n, trace):
+        _write_lines(repo, "a.txt", n)
+        repo.commit(
+            build_agent_commit_message(
+                latest_prompt="x",
+                trace=trace,
+                backend="claude",
+                backend_session_id="s1",
+                agitrack_session_id="sid",
+                model="opus",
+                token_usage={"output": 1},
+            )
+        )
+
+    running = "This turn was still running when this commit was made. The rest of it is recorded in a later commit."
+    continued = "Continued from the interaction recorded in the previous commit, which the agent made while this turn was still running."
+    repo = GitRepo.init(tmp_path)
+    commit(
+        1,
+        [
+            {"role": "user", "content": "SHIP the fix"},
+            {"role": "agent", "content": "Running the check."},
+            {"role": TRACE_NOTE_ROLE, "content": running},
+        ],
+    )
+    commit(
+        2,
+        [
+            {"role": TRACE_NOTE_ROLE, "content": continued},
+            {"role": "agent", "content": "I'll report once CI finishes."},
+        ],
+    )
+    commit(
+        3,
+        [
+            {"role": TRACE_EVENT_ROLE, "content": "(background task completed)"},
+            {"role": "agent", "content": "DONE: CI is green."},
+        ],
+    )
+    commit(4, [{"role": "user", "content": "QUICK question"}, {"role": "agent", "content": "Short answer."}])
+    commit(
+        5,
+        [
+            {"role": TRACE_EVENT_ROLE, "content": "(background task completed)"},
+            {"role": "agent", "content": "ALSO: the deploy finished."},
+        ],
+    )
+    commit(6, [{"role": "user", "content": "LAST one"}, {"role": "agent", "content": "Final."}])
+
+    entries = log_page(build_dashboard(repo), view="timeline", limit=50)["entries"]
+    turns = {t["prompts"][0]: t for e in entries for t in e.get("turns", [])}
+    ship = turns["SHIP the fix"]
+    assert ship["later"]["0"]["text"] == "I'll report once CI finishes."
+    assert [ev["text"] for ev in ship["after_event"]["0"]] == ["DONE: CI is green."]
+    # A complete reply is followed into an event turn too; the next message ends the search.
+    assert [ev["text"] for ev in turns["QUICK question"]["after_event"]["0"]] == ["ALSO: the deploy finished."]
+    assert "after_event" not in turns["LAST one"]
+
+    probe = (
+        "const _r = renderLog; renderLog = () => { _r(); const out = {};"
+        " LOGPAGE.entries.forEach((c, i) => (c.turns || []).forEach(t => t.prompts.forEach((p, k) => {"
+        "   let box = null; const el = {querySelector: s => s === '.tanswer' ? null : {after: b => { box = b; }}};"
+        "   toggleAnswer({dataset: {ans: String(i), path: (t.path || []).join('.'), sec: String(t.sections[k])},"
+        "     closest: () => el, setAttribute: () => {}, textContent: ''});"
+        "   out[p] = box ? box.innerHTML : null; })));"
+        " $('commitlog').innerHTML += '@@' + JSON.stringify(out); };"
+    )
+    drawn = _render_log(entries, tmp_path, setup='LOGTAB = "timeline"; ' + probe)
+    answers = json.loads(drawn.split("@@", 1)[1])
+    box = answers["SHIP the fix"]
+    assert "the rest of the reply" in box and "report once CI finishes" in box
+    assert "woken by a background task" in box and "DONE: CI is green." in box
+    assert "not recorded yet" not in box
+
+
 def test_an_opened_answer_grows_with_the_page_and_has_no_scroll_bar_of_its_own(tmp_path):
     # Like an expanded commit, an opened answer is laid out in full in the page: no height cap
     # and no inner scroll bar, so every opened answer reads in the one page scroll.
