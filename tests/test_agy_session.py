@@ -57,7 +57,7 @@ def _add_summary(
     depth: int = 0,
     not_fully_idle: int = 0,
 ) -> None:
-    uri = f"file://{workspace.resolve()}"
+    uri = workspace.resolve().as_uri()
     con.execute(
         """
         INSERT INTO conversation_summaries (
@@ -309,6 +309,7 @@ def test_discovery_subagent_rollup_and_programmatic_filtering(tmp_path, monkeypa
     )
     _add_summary(con, bare_id, repo, title="Summary call", modified="2026-11-28 21:05:00+00:00")
     _add_summary(con, other_id, other, title="Other repo", modified="2026-11-28 21:10:00+00:00")
+    con.close()
 
     _write_transcript(
         home,
@@ -483,6 +484,7 @@ def test_background_task_not_fully_idle_does_not_block_completed_turn(tmp_path, 
     con = _init_summaries_db(home)
     cid = "55555555-5555-5555-5555-555555555555"
     _add_summary(con, cid, repo, status="CASCADE_RUN_STATUS_IDLE", not_fully_idle=1)
+    con.close()
     _write_transcript(
         home,
         cid,
@@ -565,3 +567,10 @@ def test_background_task_wakeup_after_completed_turn_opens_background_turn():
     assert turns[1].assistant_message_id == "step-3"
     assert turns[1].final_response == "CI passed!"
     assert turns[1].complete is True
+
+
+def test_uri_to_path_handles_posix_and_windows_uris():
+    assert agy._uri_to_path("file:///Users/dev/repo") == "/Users/dev/repo"
+    assert agy._uri_to_path("file:///C:/Users/dev/repo") == "C:/Users/dev/repo"
+    assert agy._uri_to_path("file://C:/Users/dev/repo") == "C:/Users/dev/repo"
+    assert agy._uri_to_path("file:///C:/My%20Repo/app") == "C:/My Repo/app"

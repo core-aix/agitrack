@@ -237,7 +237,10 @@ def _uri_to_path(uri: str) -> str:
     if text.startswith("file://"):
         parsed = urllib.parse.urlparse(text)
         decoded = urllib.parse.unquote(parsed.path)
-        # Windows file URIs look like file:///C:/Users/... -> /C:/Users/...
+        # Windows file URIs: standard `file:///C:/Users/...` -> `/C:/Users/...`, or
+        # two-slash `file://C:/Users/...` where urlparse places `C:` in netloc.
+        if len(parsed.netloc) == 2 and parsed.netloc[1] == ":":
+            return f"{parsed.netloc}{decoded}"
         if len(decoded) >= 3 and decoded[0] == "/" and decoded[2] == ":":
             decoded = decoded[1:]
         if parsed.netloc and parsed.netloc.lower() != "localhost":
@@ -299,7 +302,7 @@ def _same_repo(directory: object, repo: Path) -> bool:
     if not isinstance(directory, str) or not directory.strip():
         return False
     try:
-        return os.path.realpath(directory) == os.path.realpath(str(repo))
+        return os.path.normcase(os.path.realpath(directory)) == os.path.normcase(os.path.realpath(str(repo)))
     except OSError:
         return False
 
@@ -1371,7 +1374,8 @@ def import_shared_session(
         return False
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        with dest.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write("".join(json.dumps(row) + "\n" for row in rows))
     except OSError:
         return False
     return True
