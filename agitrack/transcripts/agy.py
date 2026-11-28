@@ -385,14 +385,30 @@ def _unwrap_user_prompt(content: object) -> str:
     return cleaned
 
 
+def _split_model_and_effort(model: str | None) -> tuple[str | None, str | None]:
+    """Split Antigravity's combined ``<model>-<effort>`` id into ``(base_model, effort)``.
+
+    Antigravity's transcript stamps the reasoning effort into the model string itself
+    (e.g. ``gemini-4-neon-high``, ``claude-opus-5-5-low``). Separating the suffix keeps
+    ``model`` consistent with Claude Code, Codex, and OpenCode (grouping all effort levels
+    under one model on the dashboard and letting the summarizer pass ``--effort low``)
+    while recording the effort in ``reasoning_effort``."""
+    if not model or not model.strip():
+        return None, None
+    cleaned = model.strip()
+    lowered = cleaned.lower()
+    for suffix in _EFFORT_SUFFIXES:
+        if lowered.endswith(suffix) and len(cleaned) > len(suffix):
+            return cleaned[: -len(suffix)], suffix[1:]
+    return cleaned, None
+
+
 def _infer_reasoning_effort(model: str | None, *, has_thinking: bool = False) -> str | None:
     """Infer reasoning effort from Antigravity's model id suffix (e.g. ``gemini-4-neon-high``)
     or from the presence of thinking content / thinking tokens."""
-    if model:
-        lowered = model.strip().lower()
-        for suffix in _EFFORT_SUFFIXES:
-            if lowered.endswith(suffix):
-                return suffix[1:]
+    _, effort = _split_model_and_effort(model)
+    if effort:
+        return effort
     return "on" if has_thinking else None
 
 
@@ -716,11 +732,13 @@ def parse_rows(
             continue
 
         if row_type == "PLANNER_RESPONSE":
-            model = row.get("model")
-            if isinstance(model, str) and model.strip():
-                current["model"] = model.strip()
+            raw_model = row.get("model")
+            raw_model_str = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
+            base_model, parsed_effort = _split_model_and_effort(raw_model_str)
+            if base_model:
+                current["model"] = base_model
             has_thinking = bool(row.get("thinking")) or _int(row.get("thinking_tokens")) > 0
-            effort = _infer_reasoning_effort(current["model"], has_thinking=has_thinking)
+            effort = parsed_effort or ("on" if has_thinking else None)
             if effort:
                 current["reasoning_effort"] = effort
             current["tokens"].add(_step_tokens(row))
@@ -1145,14 +1163,15 @@ def session_activity_mtime(session_id: str) -> float | None:
 
 
 def session_model(session_id: str) -> str | None:
-    """The most recent model recorded in ``session_id``'s transcript, or None."""
+    """The most recent base model recorded in ``session_id``'s transcript, or None."""
     path = session_transcript_path(session_id)
     if path is None:
         return None
     for row in reversed(_read_rows(path)):
         model = row.get("model")
         if isinstance(model, str) and model.strip():
-            return model.strip()
+            base, _ = _split_model_and_effort(model)
+            return base
     return None
 
 

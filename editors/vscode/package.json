@@ -1,7 +1,7 @@
 {
   "name": "agitrack-vscode",
   "displayName": "aGiTrack",
-  "description": "Start aGiTrack with the aG button (top-right of the editor) or \"aGiTrack: Start aGiTrack\" in the Command Palette — a coding agent (Claude Code / Codex / OpenCode) that auto-commits every turn with full provenance, run inside VSCode with no terminal typing required.",
+  "description": "Start aGiTrack with the aG button (top-right of the editor) or \"aGiTrack: Start aGiTrack\" in the Command Palette: a coding agent (Claude Code / Codex / Google Antigravity / OpenCode) that auto-commits every turn with full provenance, run inside VSCode with no terminal typing required.",
   "version": "0.6.38",
   "publisher": "core-aix",
   "license": "Apache-2.0",
@@ -17,6 +17,8 @@
   "keywords": [
     "ai",
     "agent",
+    "agy",
+    "antigravity",
     "claude",
     "codex",
     "opencode",
@@ -113,9 +115,10 @@
         "agitrack.backend": {
           "type": "string",
           "default": "",
-          "enum": ["", "claude", "codex", "opencode"],
+          "enum": ["", "agy", "claude", "codex", "opencode"],
           "enumDescriptions": [
             "Use aGiTrack's configured default backend",
+            "Google Antigravity",
             "Claude Code",
             "Codex",
             "OpenCode"
@@ -126,7 +129,7 @@
           "type": "array",
           "items": { "type": "string" },
           "default": [],
-          "markdownDescription": "Any extra command-line arguments to pass to `agitrack` on launch, one per array entry (e.g. `[\"--no-worktree\", \"--delay-merge\"]`). Anything aGiTrack doesn't recognize is forwarded to the backend CLI (claude/codex/opencode), so this is the place to pass backend flags too — e.g. `[\"--\", \"--verbose\"]`. These are appended after `agitrack.backend`."
+          "markdownDescription": "Any extra command-line arguments to pass to `agitrack` on launch, one per array entry (e.g. `[\"--no-worktree\", \"--delay-merge\"]`). Anything aGiTrack doesn't recognize is forwarded to the backend CLI (agy/claude/codex/opencode), so this is the place to pass backend flags too (e.g. `[\"--\", \"--verbose\"]`). These are appended after `agitrack.backend`."
         },
         "agitrack.openOnStartup": {
           "type": "boolean",

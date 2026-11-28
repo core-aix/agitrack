@@ -132,6 +132,10 @@ class AgyBackend:
             from agitrack.transcripts.agy import configured_model
 
             resolved_model = configured_model()
+        if resolved_model:
+            from agitrack.transcripts.agy import _split_model_and_effort
+
+            resolved_model, _ = _split_model_and_effort(resolved_model)
 
         if bare and parsed_session_id:
             from agitrack.transcripts.agy import mark_programmatic

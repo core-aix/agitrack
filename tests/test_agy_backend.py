@@ -117,7 +117,7 @@ def test_agy_backend_run_parses_stream_json_and_attaches_prompt(tmp_path, monkey
     assert result.exit_code == 0
     assert result.backend == "agy"
     assert result.session_id == "conv-123"
-    assert result.model == "gemini-4-neon-high"
+    assert result.model == "gemini-4-neon"
     assert result.final_response == "Hello world!"
     assert result.tokens.input == 2000
     assert result.tokens.cache_read == 500

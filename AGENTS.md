@@ -5,7 +5,7 @@ aGiTrack stands for agent + git tracking. It is a Python library and interactive
 ## Goals
 
 - Provide a common interactive interface for coding-agent backends and Git commit automation.
-- Support Claude (Claude Code), Codex (the OpenAI Codex CLI) and OpenCode as interchangeable backends; every aGiTrack feature works the same regardless of the selected backend.
+- Support Claude (Claude Code), Codex (the OpenAI Codex CLI), Google Antigravity (`agy`), and OpenCode as interchangeable backends; every aGiTrack feature works the same regardless of the selected backend.
 - Keep the user experience similar to the selected backend CLI, while adding aGiTrack commands for agent switching, user commits, staging, status, and configuration.
 - Make agentic code changes traceable by automatically committing code changes made after agent prompts.
 - Support running aGiTrack from any folder against a target working repository.

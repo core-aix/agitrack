@@ -164,7 +164,7 @@ def test_parse_rows_unwraps_user_request_and_sums_step_tokens():
     turn = turns[0]
     assert turn.user_prompt == "Create hello.txt and edit it"
     assert turn.final_response == "DONE"
-    assert turn.model == "gemini-4-neon-low"
+    assert turn.model == "gemini-4-neon"
     assert turn.reasoning_effort == "low"
     assert turn.complete is True
     assert turn.user_message_id == "step-0"
