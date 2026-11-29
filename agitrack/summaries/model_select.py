@@ -15,6 +15,8 @@ def list_available_models(backend_name: str) -> list[str]:
         return _list_claude_models()
     if backend_name == "codex":
         return _list_codex_models()
+    if backend_name == "agy":
+        return _list_agy_models()
     return []
 
 
@@ -51,6 +53,13 @@ def compatible_summarization_model(backend_name: str, model: str | None) -> str 
         if has_provider or _looks_like_a_claude_model(model):
             return None
         return model
+    if backend_name == "agy":
+        # Antigravity uses bare ids (e.g. ``gemini-3.8-flash-low``, ``gemini-4-neon-high``,
+        # ``claude-sonnet-5-5-low``); provider-qualified OpenCode ids and Claude-CLI dated/tier
+        # ids without an effort suffix are not valid Antigravity model ids.
+        if has_provider:
+            return None
+        return model
     return model
 
 
@@ -77,6 +86,15 @@ def smallest_model(backend_name: str, models: list[str]) -> str | None:
         for model in models:
             if model.lower().endswith("-mini"):
                 return model
+    if backend_name == "agy":
+        for predicate in (
+            lambda m: "flash" in m and m.endswith("-low"),
+            lambda m: "flash" in m,
+            lambda m: m.endswith("-low"),
+        ):
+            for model in models:
+                if predicate(model.lower()):
+                    return model
     return None
 
 
@@ -162,5 +180,45 @@ def _list_claude_models() -> list[str]:
             return []
         # aGiTrack's curated Claude tiers, smallest (Haiku) → largest (Opus).
         return ["claude-haiku-4-5-20251001", "claude-sonnet-4-6", "claude-opus-4-8"]
+    except (subprocess.TimeoutExpired, OSError):
+        return []
+
+
+def _list_agy_models() -> list[str]:
+    """Antigravity's available models from ``agy models``, smallest (Flash / low) first."""
+    from agitrack.backends.agy_settings import internal_call_env
+
+    try:
+        result = subprocess.run(
+            resolve_subprocess_command(["agy", "models"]),
+            env=internal_call_env(),
+            **UTF8_TEXT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+            timeout=10,
+            **console_isolation_kwargs(),
+        )
+        if result.returncode != 0:
+            return []
+        models: list[str] = []
+        for raw_line in result.stdout.splitlines():
+            # `agy models` prints a carriage-return spinner before the first table row; take
+            # whatever follows the last `\r` on each line.
+            line = raw_line.rsplit("\r", 1)[-1].strip()
+            if not line or line.startswith("#") or line.startswith("-"):
+                continue
+            token = line.split()[0]
+            if "-" in token and not token.startswith("Fetching"):
+                models.append(token)
+        return sorted(
+            models,
+            key=lambda m: (
+                not ("flash" in m.lower() and m.lower().endswith("-low")),
+                "flash" not in m.lower(),
+                not m.lower().endswith("-low"),
+                m,
+            ),
+        )
     except (subprocess.TimeoutExpired, OSError):
         return []

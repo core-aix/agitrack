@@ -33,7 +33,7 @@ from agitrack.commits.message import _mask_secrets, _token_metadata_lines, rende
 from agitrack.git import GitRepo
 from agitrack.metrics.collect import CommitStat, Dashboard, _abbreviate_home, _display_repo, login_labels
 from agitrack.metrics.routing import Response
-from agitrack.transcripts import claude, codex, opencode
+from agitrack.transcripts import agy, claude, codex, opencode
 from agitrack.transcripts.edits import combine_patches, merge_edits_by_path, total_lines
 from agitrack.transcripts.types import ExportedSession, FileEdit, SessionRef, SessionTurn
 
@@ -190,6 +190,18 @@ def _discover(directory: Path) -> list[_Source]:
             seen_opencode.add(ref.id)
             export = partial(opencode.export_session, Path(sdir), ref.id, collect_edits=True)
             sources.append(_Source("opencode", ref.id, ref.updated, sdir, export, watch=(Path(sdir),)))
+    except Exception:
+        pass
+    try:
+        seen_agy: set[str] = set()
+        for ref, apath in agy.sessions_under(directory):
+            if ref.id in seen_agy:
+                continue
+            seen_agy.add(ref.id)
+            path = Path(apath)
+            export = partial(agy.export_session_at, path, collect_edits=True)
+            recorded = agy.recorded_cwd(path) or str(directory)
+            sources.append(_Source("agy", ref.id, ref.updated, recorded, export, watch=(path,)))
     except Exception:
         pass
     try:
@@ -399,6 +411,11 @@ def _shared_base_dir(backend: str, path: Path) -> str:
             return claude._first_cwd(path) or ""
         except Exception:
             return ""
+    if backend == "agy":
+        try:
+            return agy.recorded_cwd(path) or ""
+        except Exception:
+            return ""
     return ""
 
 
@@ -465,6 +482,8 @@ def _shared_export(backend: str, path: Path) -> "Callable[[], ExportedSession | 
         # Codex's shared transcript IS its rollout file, so — like Claude and unlike OpenCode —
         # the on-disk path can be handed straight to the exporter.
         return partial(codex.export_session_at, path, collect_edits=True)
+    if backend == "agy":
+        return partial(agy.export_session_at, path, collect_edits=True)
     if backend == "opencode":
 
         def export() -> "ExportedSession | None":
@@ -554,6 +573,10 @@ def _watch_signature(sources: list[_Source]) -> tuple[dict[str, tuple], dict[str
         pass
     try:
         watched_dirs.update(codex.watch_roots())
+    except Exception:
+        pass
+    try:
+        watched_dirs.update(agy.watch_roots())
     except Exception:
         pass
     for source in sources:

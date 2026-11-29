@@ -150,6 +150,9 @@ def agent_writable_dirs() -> list[str]:
         # (~/.codex/packages/standalone/releases/<version>/), so `codex update` writes
         # under this root; the ~/.local/bin launcher it repoints is already covered above.
         os.path.join(home, ".codex"),
+        # Antigravity CLI keeps its conversations, brain transcripts, config and updater under
+        # ~/.gemini/antigravity-cli (plus shared ~/.gemini/config); keep ~/.gemini writable.
+        os.path.join(home, ".gemini"),
     ]
     backend_exes = _backend_exes()
     for tool in backend_exes:

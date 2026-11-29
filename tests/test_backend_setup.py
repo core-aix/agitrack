@@ -43,13 +43,14 @@ def test_backend_installed_uses_executable_lookup(monkeypatch):
 
 
 def test_select_default_backend_all_installed_defaults_to_first(monkeypatch):
-    # Both installed: nothing to install, but the user IS asked which to make the default;
-    # a bare Enter (empty) takes the first (claude).
+    # All installed: nothing to install, but the user IS asked which to make the default;
+    # a bare Enter (empty) takes the first listed backend.
     monkeypatch.setattr(bs, "backend_installed", lambda name: True)
+    first = available_backends()[0]
     config = FakeConfig()
     chosen = select_default_backend(config, input_fn=_inputs(""), output_fn=lambda _s: None)
-    assert chosen == "claude"
-    assert config.saved == ["claude"]
+    assert chosen == first
+    assert config.saved == [first]
 
 
 def test_select_default_backend_two_installed_user_picks_second(monkeypatch):
@@ -68,10 +69,11 @@ def test_select_default_backend_single_list_only(monkeypatch):
     # The backends are listed exactly ONCE (with install status); the default is chosen from
     # that same list — no duplicate "Agent backends" / "Which … default" listings.
     monkeypatch.setattr(bs, "backend_installed", lambda name: True)
+    first = available_backends()[0]
     config = FakeConfig()
     lines: list[str] = []
     chosen = select_default_backend(config, input_fn=_inputs(""), output_fn=lines.append)
-    assert chosen == "claude"
+    assert chosen == first
     assert sum(1 for line in lines if "claude (installed)" in line) == 1  # listed only once
 
 
@@ -114,11 +116,11 @@ def test_select_default_backend_skip_keeps_installed_default(monkeypatch):
 
 
 def test_select_default_backend_installs_chosen_uninstalled(monkeypatch):
-    # claude installed, the rest not; the user picks '2' as the default → that backend is
+    # First backend installed, the rest not; the user picks '2' as the default → that backend is
     # installed first AND becomes the default (one unified prompt: the number is the default).
+    first, second = available_backends()[:2]
     installs = []
-    monkeypatch.setattr(bs, "backend_installed", lambda name: name == "claude" or name in installs)
-    second = available_backends()[1]
+    monkeypatch.setattr(bs, "backend_installed", lambda name: name == first or name in installs)
     config = FakeConfig()
     # "2" picks it; "y" confirms the install, which is no longer implicit — typing a number
     # used to run `curl … | bash` immediately, with no y/N and no abort.

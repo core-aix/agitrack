@@ -13,7 +13,14 @@ from agitrack.proc import resolve_subprocess_command, which_executable
 # Per-backend facts used to build a single install hint that covers macOS, Linux, AND
 # Windows — so whatever OS a user is on, they see a command that works. ``unix`` is the
 # native installer for macOS/Linux; ``npm`` is the cross-platform fallback (needs Node.js).
-_BACKEND_INSTALL = {
+_BACKEND_INSTALL: dict[str, dict[str, str | None]] = {
+    "agy": {
+        "label": "Google Antigravity",
+        "url": "https://antigravity.google",
+        "unix": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        "windows": "irm https://antigravity.google/cli/install.ps1 | iex",
+        "npm": None,
+    },
     "claude": {
         "label": "Claude Code",
         "url": "https://docs.claude.com/en/docs/claude-code",
@@ -88,16 +95,20 @@ def install_hint(name: str) -> str:
     info = _BACKEND_INSTALL.get(name)
     if info is None:
         return f"Install the '{name}' CLI and make sure it is on your PATH."
-    return "\n\n".join(
-        [
-            f"Install {info['label']} ({info['url']}):",
-            f"  macOS / Linux:  {info['unix']}",
-            f"  any OS (with Node.js):  npm install -g {info['npm']}",
+    blocks = [
+        f"Install {info['label']} ({info['url']}):",
+        f"  macOS / Linux:  {info['unix']}",
+    ]
+    if info.get("windows"):
+        blocks.append(f"  Windows (PowerShell):  {info['windows']}")
+    if info.get("npm"):
+        blocks.append(f"  any OS (with Node.js):  npm install -g {info['npm']}")
+        blocks.append(
             "  No Node.js? Install it first — macOS: brew install node · "
-            "Linux: your package manager · Windows: winget install OpenJS.NodeJS",
-            "  Then open a NEW terminal so the updated PATH is picked up.",
-        ]
-    )
+            "Linux: your package manager · Windows: winget install OpenJS.NodeJS"
+        )
+    blocks.append("  Then open a NEW terminal so the updated PATH is picked up.")
+    return "\n\n".join(blocks)
 
 
 # --- automatic installation -------------------------------------------------------------
@@ -253,13 +264,17 @@ def _offer_path_for(
 def _install_plan(name: str, info: dict, npm: str | None, which: Callable[[str], str | None]):
     """Ordered (description, command) install attempts for the current OS. POSIX prefers the
     backend's self-contained official installer (no Node needed); npm is the cross-platform
-    fallback, and the only route on Windows."""
+    fallback, and PowerShell handles native Windows installers where there is no npm package."""
     # The command is either an arg list or, for a Windows .cmd shim (npm.cmd), a fully-quoted
     # command-LINE string from resolve_subprocess_command — subprocess.run accepts both.
     plan: list[tuple[str, list[str] | str]] = []
-    if os.name != "nt" and which("bash") and which("curl"):
+    if os.name != "nt" and info.get("unix") and which("bash") and which("curl"):
         plan.append((info["unix"], ["bash", "-lc", info["unix"]]))
-    if npm:
+    if os.name == "nt" and info.get("windows"):
+        shell = which("pwsh") or which("powershell")
+        if shell:
+            plan.append((info["windows"], [shell, "-NoProfile", "-Command", info["windows"]]))
+    if npm and info.get("npm"):
         plan.append((f"npm install -g {info['npm']}", resolve_subprocess_command([npm, "install", "-g", info["npm"]])))
     return plan
 
@@ -288,7 +303,7 @@ def install_backend(
         return False
     npm = _npm_command(which)
     plan = _install_plan(name, info, npm, which)
-    if not plan:
+    if not plan and info.get("npm"):
         # Nothing to run with (e.g. Windows without Node) — install Node/npm via winget so
         # there's a way to install the backend at all.
         npm = _install_node_with_winget(output_fn, run, which)
@@ -325,7 +340,7 @@ def install_backend(
             ensure_powershell_execution_policy(output_fn)
             output_fn(f"\n{info['label']} installed.\n")
             if persist_path:
-                _offer_path_for(name, info["label"], input_fn=input_fn, output_fn=output_fn)
+                _offer_path_for(name, info.get("label") or name, input_fn=input_fn, output_fn=output_fn)
             return True
     output_fn(f"\n{info['label']} could not be made runnable automatically.\n")
     output_fn(install_hint(name))
@@ -501,4 +516,5 @@ def ensure_installed_backend(
 
 def _label(name: str) -> str:
     info = _BACKEND_INSTALL.get(name)
-    return info["label"] if info else name
+    label = info.get("label") if info else None
+    return label or name

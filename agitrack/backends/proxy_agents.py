@@ -5,7 +5,12 @@ import uuid
 from pathlib import Path
 from typing import Protocol
 
-from agitrack.transcripts import claude as claude_session, codex as codex_session, opencode as opencode_session
+from agitrack.transcripts import (
+    agy as agy_session,
+    claude as claude_session,
+    codex as codex_session,
+    opencode as opencode_session,
+)
 from agitrack.transcripts import ExportedSession, SessionRef
 
 
@@ -660,7 +665,101 @@ class CodexProxyAgent:
         return codex_session.looks_like_event_blob(content)
 
 
+class AgyProxyAgent:
+    name = "agy"
+    label = "Google Antigravity"
+    supports_session_sharing = True
+
+    def export_session_raw(self, repo: Path, session_id: str) -> str | None:
+        return agy_session.export_session_raw(repo, session_id)
+
+    def cap_shared_transcript(self, transcript: str, max_bytes: int) -> str:
+        return agy_session.cap_shared_transcript(transcript, max_bytes)
+
+    def transcript_size(self, repo: Path, session_id: str) -> int | None:
+        return agy_session.session_transcript_size(repo, session_id)
+
+    def has_local_session(self, repo: Path, session_id: str) -> bool:
+        return agy_session.has_imported_session(repo, session_id)
+
+    def import_shared_session(
+        self, repo: Path, session_id: str, transcript: str, *, overwrite: bool = False, as_id: str | None = None
+    ) -> bool:
+        return agy_session.import_shared_session(repo, session_id, transcript, overwrite=overwrite, as_id=as_id)
+
+    def new_session_id(self) -> str | None:
+        # Antigravity mints its own conversation UUID on startup; aGiTrack discovers it after launch.
+        return None
+
+    def new_import_id(self) -> str | None:
+        return agy_session.new_import_id()
+
+    def spawn_command(
+        self,
+        repo: Path,
+        *,
+        session_id: str | None,
+        resume: bool,
+        fork: bool = False,
+        commit_guidance: bool = True,
+        use_worktrees: bool = True,
+        base_repo: Path | None = None,
+        executable: list[str] | None = None,
+    ) -> list[str]:
+        # ``agy`` uses the process working directory (set to ``repo`` by the runner). Carry any
+        # existing workspace trust from ``base_repo`` onto the worktree via ``--settings`` so the
+        # user is not re-prompted for trust on every fresh worktree.
+        command = list(executable) if executable else ["agy"]
+        if resume and session_id:
+            command.extend(["--resume", session_id])
+        command.extend(agy_session.trust_args(repo, base_repo))
+        return command
+
+    def session_belongs_to_repo(self, repo: Path, session_id: str) -> bool:
+        return agy_session.session_belongs_to_repo(repo, session_id)
+
+    def ensure_resumable(self, repo: Path, session_id: str) -> bool:
+        return agy_session.prepare_resume(repo, session_id)
+
+    def mirror_to_base(self, base_repo: Path, worktree: Path, session_id: str) -> bool:
+        return False
+
+    def forget_session_in(self, repo: Path, session_id: str) -> bool:
+        return agy_session.forget_session_in(repo, session_id)
+
+    def recorded_working_dir(self, session_id: str, *, since: float | None = None) -> str | None:
+        return agy_session.session_cwd(session_id, since=since)
+
+    def retarget_working_dir(self, repo: Path, session_id: str, cwd: str, *, git_branch: str | None = None) -> bool:
+        return agy_session.retarget_session_cwd(repo, session_id, cwd, git_branch=git_branch)
+
+    def latest_session_id(self, repo: Path) -> str | None:
+        return agy_session.latest_session_id(repo)
+
+    def repo_activity(self, repo: Path) -> float | None:
+        return agy_session.repo_activity(repo)
+
+    def session_last_activity(self, session_id: str) -> float | None:
+        return agy_session.session_last_activity(session_id)
+
+    def session_transcript_path(self, session_id: str) -> Path | None:
+        return agy_session.session_transcript_path(session_id)
+
+    def list_sessions(self, repo: Path) -> list[SessionRef]:
+        return agy_session.list_sessions(repo)
+
+    def list_worktree_sessions(self, worktrees_root: Path) -> list[tuple[str, SessionRef]]:
+        return agy_session.list_worktree_sessions(worktrees_root)
+
+    def export_session(self, repo: Path, session_id: str, *, collect_edits: bool = False) -> ExportedSession | None:
+        return agy_session.export_session(repo, session_id, collect_edits=collect_edits)
+
+    def is_event_blob(self, content: str) -> bool:
+        return agy_session.looks_like_event_blob(content)
+
+
 _AGENTS: dict[str, type] = {
+    AgyProxyAgent.name: AgyProxyAgent,
     OpenCodeProxyAgent.name: OpenCodeProxyAgent,
     ClaudeProxyAgent.name: ClaudeProxyAgent,
     CodexProxyAgent.name: CodexProxyAgent,

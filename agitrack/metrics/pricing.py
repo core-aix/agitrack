@@ -52,9 +52,12 @@ def reference() -> dict[str, str]:
 
 
 # The provider a backend's bare model ids belong to.
-_BACKEND_PROVIDER = {"claude": "anthropic", "codex": "openai"}
+_BACKEND_PROVIDER = {"agy": "google", "claude": "anthropic", "codex": "openai"}
 _DATE_SUFFIX = re.compile(r"-\d{8}$")
 _BRACKET_SUFFIX = re.compile(r"\[[^\]]*\]$")
+# Antigravity appends reasoning-effort suffixes to model ids (e.g. "gemini-4-neon-high",
+# "claude-opus-5-5-low"); stripping them maps onto the provider's base model entry.
+_EFFORT_SUFFIX = re.compile(r"-(?:xhigh|high|medium|low|max)$")
 # A version: a run of numbers joined by "." or "-" ("4-8", "5.6", "6"). The rest of the name is
 # its FAMILY, so claude-opus-4-8 and claude-opus-5-5 share "claude-opus-#".
 _VERSION = re.compile(r"\d+(?:[.-]\d+)*")
@@ -88,7 +91,7 @@ def _lookup(provider: str, name: str) -> Rates | None:
     if not table:
         return None
     variants = [name]
-    for pattern in (_BRACKET_SUFFIX, _DATE_SUFFIX):  # "claude-opus-4-8[1m]", "...-20251001"
+    for pattern in (_BRACKET_SUFFIX, _DATE_SUFFIX, _EFFORT_SUFFIX):  # "claude-opus-4-8[1m]", "...-20251001", "...-high"
         trimmed = pattern.sub("", variants[-1])
         if trimmed and trimmed not in variants:
             variants.append(trimmed)
@@ -121,7 +124,12 @@ def rates_for(backend: str | None, model: str | None) -> Rates | None:
         if last.startswith("claude-"):
             candidates.append(("anthropic", last))
     else:
-        provider = "anthropic" if model.startswith("claude-") else _BACKEND_PROVIDER.get(backend or "", "")
+        if model.startswith("claude-"):
+            provider = "anthropic"
+        elif model.startswith("gpt-") and backend == "agy":
+            provider = "openai"
+        else:
+            provider = _BACKEND_PROVIDER.get(backend or "", "")
         if provider:
             candidates.append((provider, model))
     for provider, name in candidates:

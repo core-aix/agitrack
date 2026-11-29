@@ -489,7 +489,9 @@ def _turn(
     )
 
 
-def _patch_discovery(monkeypatch, *, claude_sessions=None, opencode_sessions=None, codex_sessions=None):
+def _patch_discovery(
+    monkeypatch, *, claude_sessions=None, opencode_sessions=None, codex_sessions=None, agy_sessions=None
+):
     """Make build_backtrace read from in-memory synthetic sessions instead of the real
     filesystem/OpenCode CLI. ``*_sessions`` map session id -> ExportedSession.
 
@@ -500,6 +502,7 @@ def _patch_discovery(monkeypatch, *, claude_sessions=None, opencode_sessions=Non
     claude_sessions = claude_sessions or {}
     opencode_sessions = opencode_sessions or {}
     codex_sessions = codex_sessions or {}
+    agy_sessions = agy_sessions or {}
 
     monkeypatch.setattr(
         claude,
@@ -530,6 +533,15 @@ def _patch_discovery(monkeypatch, *, claude_sessions=None, opencode_sessions=Non
         lambda d: [(SessionRef(id=sid, updated=float(i)), "/repo") for i, sid in enumerate(opencode_sessions)],
     )
     monkeypatch.setattr(opencode, "export_session", lambda repo, sid, collect_edits=False: opencode_sessions.get(sid))
+    monkeypatch.setattr(
+        bt.agy,
+        "sessions_under",
+        lambda d: [
+            (SessionRef(id=sid, updated=float(i)), f"/fake/agy/{sid}.jsonl") for i, sid in enumerate(agy_sessions)
+        ],
+    )
+    monkeypatch.setattr(bt.agy, "recorded_cwd", lambda p: "/repo")
+    monkeypatch.setattr(bt.agy, "export_session_at", lambda path, **kwargs: agy_sessions.get(Path(path).stem))
 
 
 def test_discover_dedupes_session_recorded_under_repo_and_worktree(monkeypatch, tmp_path):
@@ -551,6 +563,7 @@ def test_discover_dedupes_session_recorded_under_repo_and_worktree(monkeypatch, 
     monkeypatch.setattr(claude, "_first_cwd", lambda p: "/repo")
     monkeypatch.setattr(bt.opencode, "sessions_under", lambda d: [])
     monkeypatch.setattr(bt.codex, "sessions_under", lambda d: [])
+    monkeypatch.setattr(bt.agy, "sessions_under", lambda d: [])
 
     sources = bt._discover(tmp_path)
     assert len(sources) == 1
@@ -565,6 +578,12 @@ def test_build_backtrace_merges_every_backend(monkeypatch, tmp_path):
     from agitrack.backends.proxy_agents import available_backends
 
     edit = make_edit("/repo/a.py", "", "x\ny\n", status="added")
+    agy_es = ExportedSession(
+        session_id="a1",
+        model="gemini-4-neon-high",
+        updated=2000,
+        turns=[_turn("do an agy thing", model="gemini-4-neon-high")],
+    )
     claude_es = ExportedSession(
         session_id="c1", model="claude-opus-4-8", updated=2000, turns=[_turn("do a claude thing", edits=[edit])]
     )
@@ -576,6 +595,7 @@ def test_build_backtrace_merges_every_backend(monkeypatch, tmp_path):
     )
     _patch_discovery(
         monkeypatch,
+        agy_sessions={"a1": agy_es},
         claude_sessions={"c1": claude_es},
         codex_sessions={"x1": codex_es},
         opencode_sessions={"o1": oc_es},
@@ -583,9 +603,9 @@ def test_build_backtrace_merges_every_backend(monkeypatch, tmp_path):
 
     view = bt.build_backtrace(tmp_path)
     assert not view.is_empty
-    assert view.session_count == 3 and view.edited_sessions == 1
+    assert view.session_count == 4 and view.edited_sessions == 1
     assert view.backends == available_backends()
-    assert view.dashboard.total_commits == 3
+    assert view.dashboard.total_commits == 4
     assert set(view.dashboard.by_backend) == set(available_backends())
     # the claude turn's edit shows up as tracked-AI lines and a diff entry
     assert view.dashboard.ai_lines == (2, 0)

@@ -6,14 +6,14 @@
 
 aGiTrack stands for *agent + git tracking*. It's a command-line tool that runs an AI coding agent for you and turns each change the agent makes into a git commit automatically — with a record of what you asked, what the agent did, and how many tokens it used. You get a clean, reviewable git history of the AI's work without committing anything by hand.
 
-You can use **Claude (Claude Code)**, **Codex (OpenAI's Codex CLI)** or **OpenCode** as the AI agent — they're interchangeable, and every aGiTrack feature works the same way with any of them. Support for more agents is planned.
+You can use **Claude (Claude Code)**, **Codex (OpenAI's Codex CLI)**, **Google Antigravity (`agy`)**, or **OpenCode** as the AI agent: they're interchangeable, and every aGiTrack feature works the same way with any of them. Support for more agents is planned.
 
 
 ## Requirements
 
 aGiTrack runs on **macOS, Linux, and natively on Windows** (PowerShell / Windows Terminal — no WSL required; WSL still works too). It works in the common terminal apps (iTerm2, Apple Terminal, Alacritty, kitty, GNOME Terminal, Konsole, tmux, the VS Code terminal, and Windows Terminal); on a terminal that lacks some advanced features, it still works, just with fewer visual frills. On Windows it drives the agent through a pseudo-console (ConPTY); the sandbox that confines agent writes is macOS/Linux-only, so on Windows the agent runs unconfined (aGiTrack instead warns if the agent edits the base repo outside its worktree).
 
-You need **git** and at least one AI agent — [Claude Code](https://docs.claude.com/en/docs/claude-code), [Codex CLI](https://developers.openai.com/codex/cli) or [OpenCode](https://opencode.ai) — installed and on your `PATH`. The dashboard can also use the **GitHub CLI (`gh`)** to show each commit's author by their GitHub username: install it from [cli.github.com](https://cli.github.com) and run `gh auth login`. `gh` is optional — without it, the dashboard still works and just groups authors by email instead.
+You need **git** and at least one AI agent ([Claude Code](https://docs.claude.com/en/docs/claude-code), [Codex CLI](https://developers.openai.com/codex/cli), [Google Antigravity](https://antigravity.google), or [OpenCode](https://opencode.ai)) installed and on your `PATH`. The dashboard can also use the **GitHub CLI (`gh`)** to show each commit's author by their GitHub username: install it from [cli.github.com](https://cli.github.com) and run `gh auth login`. `gh` is optional: without it, the dashboard still works and just groups authors by email instead.
 
 ## Install
 
@@ -30,13 +30,14 @@ aGiTrack is a Python package (**Python 3.10+**), installed with `pip` or `pipx`.
    ```bash
    pipx install agitrack
    ```
-3. **Prerequisites** — git (required), a backend (Claude Code, Codex **or** OpenCode), and optionally `gh` (lets the dashboard show authors by GitHub username):
+3. **Prerequisites**: git (required), a backend (Claude Code, Codex, Google Antigravity, **or** OpenCode), and optionally `gh` (lets the dashboard show authors by GitHub username):
    ```bash
    brew install git
-   curl -fsSL https://claude.ai/install.sh | bash   # Claude Code …
-   npm install -g @openai/codex                      # … or Codex
-   npm install -g opencode-ai                        # … or OpenCode
-   brew install gh                                   # optional
+   curl -fsSL https://claude.ai/install.sh | bash            # Claude Code ...
+   npm install -g @openai/codex                               # ... or Codex
+   curl -fsSL https://antigravity.google/cli/install.sh | bash # ... or Google Antigravity
+   npm install -g opencode-ai                                 # ... or OpenCode
+   brew install gh                                            # optional
    ```
 
 ### Windows (native — no WSL)
@@ -64,14 +65,15 @@ aGiTrack runs natively on Windows (PowerShell / Windows Terminal — WSL not req
    ```
    This pulls in **`pywinpty`** automatically (a prebuilt wheel — no C/Rust compiler needed) to drive the agent through a pseudo-console (ConPTY). If `agitrack` isn't found afterward, your Python `Scripts` dir isn't on PATH — install with `pipx install agitrack` (which puts it on PATH for you) or run it as `py -m agitrack`.
 
-**Prerequisites (either option)** — git (required), a backend (Claude Code, Codex **or** OpenCode), and optionally `gh`:
+**Prerequisites (either option)**: git (required), a backend (Claude Code, Codex, Google Antigravity, **or** OpenCode), and optionally `gh`:
 
 ```powershell
 winget install Git.Git
-npm install -g @anthropic-ai/claude-code   # Claude Code … (no Node? winget install OpenJS.NodeJS)
-npm install -g @openai/codex               # … or Codex
-   npm install -g opencode-ai                 # … or OpenCode
-winget install GitHub.cli                  # optional
+npm install -g @anthropic-ai/claude-code                   # Claude Code ... (no Node? winget install OpenJS.NodeJS)
+npm install -g @openai/codex                               # ... or Codex
+irm https://antigravity.google/cli/install.ps1 | iex       # ... or Google Antigravity
+npm install -g opencode-ai                                 # ... or OpenCode
+winget install GitHub.cli                                  # optional
 ```
 
 > The write-confinement **sandbox is macOS/Linux-only**. On Windows the agent runs unconfined; instead of blocking writes, aGiTrack watches the base repository and warns you only **if** the agent actually edits files outside its worktree.
@@ -87,12 +89,14 @@ winget install GitHub.cli                  # optional
    ```bash
    pipx install agitrack
    ```
-3. **Prerequisites** — git (required), a backend (Claude Code, Codex **or** OpenCode), and optionally `gh`:
+3. **Prerequisites**: git (required), a backend (Claude Code, Codex, Google Antigravity, **or** OpenCode), and optionally `gh`:
    ```bash
-   sudo apt install git    # (or your package manager)
-   curl -fsSL https://claude.ai/install.sh | bash   # Claude Code …
-   npm install -g opencode-ai                        # … or OpenCode
-   sudo apt install gh     # optional
+   sudo apt install git                                       # (or your package manager)
+   curl -fsSL https://claude.ai/install.sh | bash             # Claude Code ...
+   npm install -g @openai/codex                               # ... or Codex
+   curl -fsSL https://antigravity.google/cli/install.sh | bash # ... or Google Antigravity
+   npm install -g opencode-ai                                 # ... or OpenCode
+   sudo apt install gh                                        # optional
    ```
 
 ### Local development
@@ -154,7 +158,7 @@ To skip the menu, name the mode on the command line:
 
 **`agitrack stop` is the one way to stop.** Whatever is holding the repository, it stops it: the background tracker, an interactive session, and this repository's dashboard. You do not have to remember which mode you started.
 
-In interactive mode (`-i`), aGiTrack launches the AI agent's normal interface (Claude, Codex or OpenCode) and sits quietly between you and it — you use the agent exactly as you would on its own. At the bottom of the screen, aGiTrack adds a status line showing: the current session and the branch its work goes into (in **bold** when that branch isn't the one you have checked out), which agent is running, whether commit summaries are on, and which repository you're working in. Press `Ctrl-G` at any time to open aGiTrack's own menu (you can change this key with `menu_key` in `~/.agitrack/config.json` — see Configuration).
+In interactive mode (`-i`), aGiTrack launches the AI agent's normal interface (Claude, Codex, Google Antigravity, or OpenCode) and sits quietly between you and it: you use the agent exactly as you would on its own. At the bottom of the screen, aGiTrack adds a status line showing: the current session and the branch its work goes into (in **bold** when that branch isn't the one you have checked out), which agent is running, whether commit summaries are on, and which repository you're working in. Press `Ctrl-G` at any time to open aGiTrack's own menu (you can change this key with `menu_key` in `~/.agitrack/config.json`, see Configuration).
 
 ### Modes at a glance
 
@@ -186,6 +190,7 @@ Choose the backend (also saved as the global default for future runs):
 ```bash
 agitrack --backend claude
 agitrack --backend codex
+agitrack --backend agy
 agitrack --backend opencode
 ```
 
@@ -244,7 +249,7 @@ Only **one** aGiTrack may run per repository (a foreground TUI or a background d
 
 **Whichever agent you open.** A background tracker is not tied to one backend. It watches every coding agent **installed on your machine** and follows the one you actually drive in this repo: start it while your default is OpenCode, then open Claude Code, and those turns are tracked as Claude's — the commit metadata names the backend that really did the work. Every installed backend's session-start hook is armed too, so any of them can start the tracker again after a reboot, and each gets aGiTrack's commit-guidance note where its CLI has a channel for one. Which backend is followed is decided by whose conversation *in this repository* was active most recently, so a backend you used here once last month never steals a session running now; a turn in flight is never abandoned mid-way.
 
-Only **repo-local AI work is ever tracked.** aGiTrack keys the backend session strictly to this repository's directory (Claude by its per-directory transcript store; Codex and OpenCode by each session's recorded working directory), so a session you drive in a *different* repo is never picked up by this repo's tracker.
+Only **repo-local AI work is ever tracked.** aGiTrack keys the backend session strictly to this repository's directory (Claude by its per-directory transcript store; Codex, Google Antigravity, and OpenCode by each session's recorded working directory), so a session you drive in a *different* repo is never picked up by this repo's tracker.
 
 #### Never forget to start it: track (or auto-start) on commit
 
@@ -268,7 +273,7 @@ In interactive mode (`-i`), press `Ctrl-G` to open aGiTrack's menu, then pick a 
 
 ```text
 sessions                  switch / start (own worktree) / stop a live session
-agent-backend             switch backend (claude|codex|opencode); shows a picker
+agent-backend             switch backend (agy|claude|codex|opencode); shows a picker
 git-unstaged              show intentionally unstaged files
 git-commit                commit your changes (folds in pending agent turns in --manual-commits mode)
 dashboard                 open this repo on the dashboard (it keeps running after aGiTrack quits, until `agitrack -d stop`)
@@ -374,7 +379,7 @@ Before anything is generated (or if no backend is configured) the page still sho
 
 ## Backtrace — show and commit a history you didn't track from day one
 
-Didn't run aGiTrack from the start? `--backtrace` **reconstructs** how your past Claude, Codex and OpenCode sessions changed a directory, purely from the transcripts already on your machine — so you can see (and even bake in) the tracked history retroactively, with no prior aGiTrack use and even in a directory that was never a git repo.
+Didn't run aGiTrack from the start? `--backtrace` **reconstructs** how your past Claude, Codex, Google Antigravity, and OpenCode sessions changed a directory, purely from the transcripts already on your machine, so you can see (and even bake in) the tracked history retroactively, with no prior aGiTrack use and even in a directory that was never a git repo.
 
 ```bash
 agitrack --backtrace                 # open this directory's backtrace view on the dashboard
@@ -419,7 +424,7 @@ agitrack --backtrace                 # reconstructs from local sessions AND ever
 
 ## Sharing sessions
 
-You can share a full agent conversation with collaborators through the repo's git remote, and resume each other's sessions. It's **opt-in** — nothing is ever uploaded until you explicitly share a session. All three backends are supported: Claude and Codex share their per-session transcript files (Claude's `.jsonl` under `~/.claude/projects/`, Codex's rollout under `~/.codex/sessions/`), and OpenCode shares its session via the built-in `opencode export`/`import`.
+You can share a full agent conversation with collaborators through the repo's git remote, and resume each other's sessions. It's **opt-in**: nothing is ever uploaded until you explicitly share a session. All four backends are supported: Claude, Codex, and Google Antigravity share their per-session JSONL transcript files (`~/.claude/projects/`, `~/.codex/sessions/`, `~/.gemini/antigravity-cli/brain/`), and OpenCode shares its session via the built-in `opencode export`/`import`.
 
 From the `session` menu (`Ctrl-G` → `session`) — where each session is also marked **⇪ shared** or **⇪ auto-share** if you've shared it:
 
@@ -438,22 +443,22 @@ Shared sessions also appear in the [dashboard](#dashboard) under **shared sessio
 
 ### Backends
 
-aGiTrack runs a separate coding agent rather than talking to an AI model itself. Claude (Claude Code), Codex (the OpenAI Codex CLI) and OpenCode are interchangeable, and every feature works the same with any of them. Each repository remembers which agent it uses; your overall default is stored in `~/.agitrack/config.json`.
+aGiTrack runs a separate coding agent rather than talking to an AI model itself. Claude (Claude Code), Codex (the OpenAI Codex CLI), Google Antigravity (`agy`), and OpenCode are interchangeable, and every feature works the same with any of them. Each repository remembers which agent it uses; your overall default is stored in `~/.agitrack/config.json`.
 
-To know what to commit, aGiTrack reads the agent's own record of the conversation: the transcript Claude keeps under `~/.claude/projects/`, the rollout file Codex appends under `~/.codex/sessions/`, and `opencode export` for OpenCode. (In JSON mode it instead runs the agent once per prompt and captures its final reply.)
+To know what to commit, aGiTrack reads the agent's own record of the conversation: the transcript Claude keeps under `~/.claude/projects/`, the rollout file Codex appends under `~/.codex/sessions/`, the JSONL transcript Antigravity writes under `~/.gemini/antigravity-cli/brain/`, and `opencode export` for OpenCode. (In JSON mode it instead runs the agent once per prompt and captures its final reply.)
 
 Every feature works on every backend, but the agents themselves differ in what they expose. The honest differences:
 
-| | Claude Code | Codex | OpenCode |
-|---|---|---|---|
-| `--backend` name | `claude` | `codex` | `opencode` |
-| Session transcript | one `.jsonl` per session | one rollout `.jsonl` per session | its own session store |
-| aGiTrack picks the session id | yes | no — Codex mints its own | no |
-| Session sharing / resume across machines | yes | yes | yes |
-| aGiTrack's "don't self-commit" note | yes (`--append-system-prompt`) | **no** — see below | **no** |
-| Reasoning tokens reported separately | no (folded into `output`) | yes | yes |
-| Sub-agent tokens counted | yes (sidechains) | yes (spawned threads) | yes (`task` tool) |
-| MCP servers / tools, skills, plugins | yes | yes | MCP only |
+| | Claude Code | Codex | Google Antigravity | OpenCode |
+|---|---|---|---|---|
+| `--backend` name | `claude` | `codex` | `agy` | `opencode` |
+| Session transcript | one `.jsonl` per session | one rollout `.jsonl` per session | one `.jsonl` per session | its own session store |
+| aGiTrack picks the session id | yes | no (Codex mints its own) | no (`agy` mints its own) | no |
+| Session sharing across machines | yes | yes | yes (transcript) | yes |
+| aGiTrack's "don't self-commit" note | yes (`--append-system-prompt` / hook) | background hook (`.codex/hooks.json`) | background hook (`.agents/hooks.json`) | **no** |
+| Reasoning tokens reported separately | no (folded into `output`) | yes | yes | yes |
+| Sub-agent tokens counted | yes (sidechains) | yes (spawned threads) | yes (child conversations) | yes (`task` tool) |
+| MCP servers / tools, skills, plugins | yes | yes | MCP, skills, subagents | MCP only |
 
 Two Codex-specific notes worth knowing:
 
@@ -692,7 +697,7 @@ Use the structured JSON prompt-loop (mainly for testing and programmatic drivers
 agitrack --json
 ```
 
-The JSON prompt-loop invokes the backend non-interactively for each prompt (`opencode run --format json`, `codex exec --json`, or `claude -p --output-format json`) so aGiTrack can capture the final response and create traceable commits. (`--mode json` is a deprecated alias for `--json`.)
+The JSON prompt-loop invokes the backend non-interactively for each prompt (`opencode run --format json`, `codex exec --json`, `agy --output-format stream-json -p=...`, or `claude -p --output-format json`) so aGiTrack can capture the final response and create traceable commits. (`--mode json` is a deprecated alias for `--json`.)
 
 In JSON mode, plain text is sent to the active agent backend:
 
@@ -708,7 +713,7 @@ JSON mode aGiTrack commands use `:` so backend-native `/` input is not intercept
 :user-commit               create a user commit
 :stage                     review and stage untracked files
 :unstaged                  show intentionally unstaged files
-:agent-backend <backend>   switch backend (claude|codex|opencode)
+:agent-backend <backend>   switch backend (agy|claude|codex|opencode)
 :exit                      exit
 ```
 
@@ -734,6 +739,7 @@ For a programmatic driver, `agitrack --json --json-events` emits one machine-rea
 ```bash
 scripts/demo.sh                      # drive the demo with claude
 scripts/demo.sh --backend codex      # ... or with codex
+scripts/demo.sh --backend agy        # ... or with Google Antigravity
 scripts/demo.sh --backend opencode   # ... or with opencode
 scripts/demo.sh --model haiku --dir /tmp/agitrack-demo
 ```
@@ -744,7 +750,7 @@ The VSCode extension — on the [Marketplace](https://marketplace.visualstudio.c
 
 ### Forwarding arguments to the backend
 
-aGiTrack does not reduce the backend's own functionality: any **option** it doesn't recognize is forwarded verbatim to the backend CLI (`claude` / `codex` / `opencode`). A bare word is not — that position belongs to aGiTrack's own commands (`status`, `stop`), so an unrecognized one is reported as an unknown command rather than silently becoming the agent's prompt.
+aGiTrack does not reduce the backend's own functionality: any **option** it doesn't recognize is forwarded verbatim to the backend CLI (`agy` / `claude` / `codex` / `opencode`). A bare word is not: that position belongs to aGiTrack's own commands (`status`, `stop`), so an unrecognized one is reported as an unknown command rather than silently becoming the agent's prompt.
 
 ```bash
 agitrack --backend opencode --port 12345      # --port 12345 goes to opencode
@@ -774,7 +780,7 @@ The value is split like a shell command and must ultimately exec the chosen back
 // ~/.agitrack/config.json (or a repo's .agitrack/config.json)
 "backend_command": "somewrapper claude"
 // or, per backend:
-"backend_command": { "claude": "somewrapper claude", "codex": "somewrapper codex", "opencode": "somewrapper opencode" }
+"backend_command": { "agy": "somewrapper agy", "claude": "somewrapper claude", "codex": "somewrapper codex", "opencode": "somewrapper opencode" }
 ```
 
 A `--backend-command` on the command line overrides the config value for that run. The wrapper applies wherever aGiTrack launches the agent — interactive mode, scripted `--prompt` runs, and the per-turn summarizer.
@@ -820,9 +826,9 @@ User-wide settings live in `~/.agitrack/config.json` (override the directory wit
 }
 ```
 
-`default_backend` (`claude`, `codex` or `opencode`) is used for repositories that have no backend recorded yet. It is updated whenever you pass `--backend` or switch backends with `agent-backend`.
+`default_backend` (`agy`, `claude`, `codex`, or `opencode`) is used for repositories that have no backend recorded yet. It is updated whenever you pass `--backend` or switch backends with `agent-backend`.
 
-`sandbox` (default `true`) confines the agent's writes to its own session worktree (via `sandbox-exec` on macOS and `bubblewrap` on Linux), keeping the base repository and sibling worktrees read-only to the agent. The backend agent's own install/update directories stay writable, so the agent (Claude Code, Codex or OpenCode) can still update itself in place while running under aGiTrack. Set it to `false` to disable confinement (or pass `--no-sandbox` for a single run); when sandboxing is unavailable, aGiTrack instead warns when the base repository is edited while a session runs.
+`sandbox` (default `true`) confines the agent's writes to its own session worktree (via `sandbox-exec` on macOS and `bubblewrap` on Linux), keeping the base repository and sibling worktrees read-only to the agent. The backend agent's own install/update directories stay writable, so the agent (Claude Code, Codex, Google Antigravity, or OpenCode) can still update itself in place while running under aGiTrack. Set it to `false` to disable confinement (or pass `--no-sandbox` for a single run); when sandboxing is unavailable, aGiTrack instead warns when the base repository is edited while a session runs.
 
 `allowed_edit_paths` (default empty) is a list of extra paths the sandbox lets the agent write to, beyond its worktree — for example a shared data directory or a sibling package the agent needs to edit. Specify them in config as a JSON list (`"allowed_edit_paths": ["/srv/data", "../shared"]`), or for a single run on the command line with `--allowed-edit-paths`, separating multiple paths with your platform's `PATH` separator (`:` on macOS/Linux). A command-line value replaces the config list for that run. On macOS the carve-out covers paths that don't exist yet (the agent can create them); under Linux bubblewrap, a path under the read-only base must already exist to become writable.
 

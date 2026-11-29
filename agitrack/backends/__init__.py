@@ -29,11 +29,13 @@ def _registry() -> dict[str, type]:
     # Imported lazily: the backend modules import from `agitrack.proc`, which pulls in the
     # platform layer, and importing them at package-import time makes `agitrack.backends`
     # unimportable in the minimal contexts (installer probes, --version) that only need names.
+    from agitrack.backends.agy import AgyBackend
     from agitrack.backends.claude import ClaudeBackend
     from agitrack.backends.codex import CodexBackend
     from agitrack.backends.opencode import OpenCodeBackend
 
     return {
+        AgyBackend.name: AgyBackend,
         ClaudeBackend.name: ClaudeBackend,
         CodexBackend.name: CodexBackend,
         OpenCodeBackend.name: OpenCodeBackend,

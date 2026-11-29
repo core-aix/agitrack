@@ -2791,10 +2791,10 @@ def test_every_backend_with_a_portable_transcript_flags_sharing_support():
     # default to "unsupported" here — the share menu would just tell its users no.
     for name in available_backends():
         assert make_proxy_agent(name).supports_session_sharing is True, name
-    assert set(available_backends()) == {"claude", "codex", "opencode"}
+    assert set(available_backends()) == {"agy", "claude", "codex", "opencode"}
 
 
-@pytest.mark.parametrize("backend", ["claude", "codex", "opencode"])
+@pytest.mark.parametrize("backend", ["agy", "claude", "codex", "opencode"])
 def test_the_proxy_agent_delegates_sharing_to_its_transcript_module(tmp_path, monkeypatch, backend):
     # Every backend's agent is a thin forwarder onto its transcript module. The forwarding is
     # what the whole share/resume flow calls, and a method left off a newly added agent shows up
@@ -2836,16 +2836,48 @@ def test_the_proxy_agent_delegates_sharing_to_its_transcript_module(tmp_path, mo
     assert calls["import"][4] == "sid_2"
 
 
-@pytest.mark.parametrize("backend", ["claude", "codex", "opencode"])
+@pytest.mark.parametrize("backend", ["agy", "claude", "codex", "opencode"])
 def test_a_cap_never_grows_a_transcript_or_makes_it_unreadable(tmp_path, backend):
     # The cap runs on EVERY share (git rejects an oversized blob outright), so it is on the
-    # common path for all three backends. Two properties it must never violate, whatever the
+    # common path for all backends. Two properties it must never violate, whatever the
     # transcript shape: the result fits, and what survives still parses into real turns — a
     # capped copy the backend can't load is a share that silently can't be resumed.
     from agitrack.backends.proxy_agents import make_proxy_agent
     from agitrack.sessions.store import _transcript_is_readable
 
-    if backend == "claude":
+    if backend == "agy":
+        rows = []
+        for i in range(150):
+            rows.append(
+                json.dumps(
+                    {
+                        "step_index": i * 2,
+                        "source": "USER_EXPLICIT",
+                        "type": "USER_INPUT",
+                        "status": "DONE",
+                        "created_at": "2026-11-28T21:44:29Z",
+                        "content": f"<USER_REQUEST>\nprompt {i} {'P' * 300}\n</USER_REQUEST>",
+                    }
+                )
+            )
+            rows.append(
+                json.dumps(
+                    {
+                        "step_index": i * 2 + 1,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "created_at": "2026-11-28T21:44:30Z",
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 100,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 10,
+                        "content": f"ok {i}",
+                    }
+                )
+            )
+        raw = "\n".join(rows) + "\n"
+    elif backend == "claude":
         rows = []
         for i in range(300):
             role = "user" if i % 2 == 0 else "assistant"

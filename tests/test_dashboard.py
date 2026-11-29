@@ -743,9 +743,9 @@ def test_a_filtered_timeline_shows_only_what_was_asked_of_the_matching_parts(tmp
     )
     assert "BANANA" in drawn and "APPLE" not in drawn
     assert '<span class="teng" title="asked of the backend / model you filtered by">gpt-5.5</span>' in drawn
-    assert 'class="teng"' not in _render_log(
-        log_page(dash, view="timeline")["entries"], tmp_path, setup='LOGTAB = "timeline"; '
-    )
+    # Unfiltered, a commit holding turns from two backends names each message's backend too.
+    whole_drawn = _render_log(log_page(dash, view="timeline")["entries"], tmp_path, setup='LOGTAB = "timeline"; ')
+    assert ">claude · claude-opus-4-8</span>" in whole_drawn and ">codex · gpt-5.5</span>" in whole_drawn
 
 
 def test_a_subagent_block_an_older_version_repeated_on_every_turn_is_counted_once(tmp_path):
@@ -3160,7 +3160,7 @@ def test_a_timeline_message_in_a_plain_commit_points_at_its_own_section(tmp_path
     ]
 
 
-def _render_log(entries: list[dict], tmp_path, setup: str = "") -> str:
+def _render_log(entries: list[dict], tmp_path, setup: str = "", items: list | None = None) -> str:
     """What the dashboard script draws for this log page (``renderLog``), under node."""
     import os
     import shutil
@@ -3180,7 +3180,9 @@ def _render_log(entries: list[dict], tmp_path, setup: str = "") -> str:
     script = work / "log.js"
     run = (
         setup
-        + f"LOGPAGE = {{entries: {json.dumps(entries)}, total: {len(entries)}, offset: 0, limit: 50}}; renderLog();"
+        + f"LOGPAGE = {{entries: {json.dumps(entries)}, total: {len(entries)}, offset: 0, limit: 50"
+        + (f", items: {json.dumps(items)}" if items is not None else "")
+        + "}; renderLog();"
     )
     script.write_text(
         "const SOURCE = "
@@ -3208,10 +3210,11 @@ def _render_log(entries: list[dict], tmp_path, setup: str = "") -> str:
     return result.stdout
 
 
-def test_the_timeline_interleaves_what_was_asked_with_the_commits_it_led_to(tmp_path):
-    """Newest first, by time: a message shows where it was sent, even when it went into a LATER
-    commit than the one made just after it (a fold), and each says which commit it went into.
-    The commits tab is unchanged."""
+def test_the_timeline_shows_each_message_with_the_commit_it_led_to(tmp_path):
+    """Newest first: each commit, then the messages it holds, newest first, even when one was
+    sent before an EARLIER commit than its own (a fold): placed at the moment it was sent, it read
+    as the reason for that other commit. Each message still says when it was sent, and which
+    commit it went into. The commits tab is unchanged."""
     newer = {
         "sha": "b" * 40,
         "short": "bbbbbbbb",
@@ -3236,7 +3239,7 @@ def test_the_timeline_interleaves_what_was_asked_with_the_commits_it_led_to(tmp_
         "turns": [{"at": None, "prompts": ["KIWI undated"]}],
     }
     out = _render_log([newer, older], tmp_path, setup='LOGTAB = "timeline"; ')
-    order = [out.index(word) for word in ("fold commit", "LIME", "LEMON", "middle commit", "KIWI", "ORANGE")]
+    order = [out.index(word) for word in ("fold commit", "LIME", "LEMON", "ORANGE", "middle commit", "KIWI")]
     assert order == sorted(order)
     # Each message says where to find more: the commit it went into, by id.
     assert out.count('more in <span class="tsha">bbbbbbbb</span> →') == 3
@@ -3248,7 +3251,7 @@ def test_the_timeline_interleaves_what_was_asked_with_the_commits_it_led_to(tmp_
 
     # Oldest first, the same rows run forwards: each message before the commit it went into.
     rev = _render_log([older, newer], tmp_path, setup='LOGTAB = "timeline"; state.sort = "oldest"; ')
-    order = [rev.index(word) for word in ("ORANGE", "KIWI", "middle commit", "LEMON", "LIME", "fold commit")]
+    order = [rev.index(word) for word in ("KIWI", "middle commit", "ORANGE", "LEMON", "LIME", "fold commit")]
     assert order == sorted(order)
 
     commits = _render_log([newer, older], tmp_path, setup='LOGTAB = "commits"; ')
@@ -3519,6 +3522,89 @@ def test_show_answer_finds_the_reply_a_later_commit_holds(tmp_path):
     assert "later" not in other  # a complete reply of its own needs no search
 
 
+def test_show_answer_goes_on_into_the_turn_a_background_task_woke_the_agent_for(tmp_path):
+    # Seen live: the agent committed mid-turn, ended the turn's rest with "I'll report once CI
+    # finishes", and gave its real final reply in the turn the finished CI watch woke it for. That
+    # turn is its own record, opened by a background event rather than a message, so the answer
+    # shown stopped at the promise. It goes on into that record now, up to the next message.
+    from agitrack.commits.message import TRACE_EVENT_ROLE, TRACE_NOTE_ROLE
+    from agitrack.metrics.web import log_page
+
+    def commit(n, trace):
+        _write_lines(repo, "a.txt", n)
+        repo.commit(
+            build_agent_commit_message(
+                latest_prompt="x",
+                trace=trace,
+                backend="claude",
+                backend_session_id="s1",
+                agitrack_session_id="sid",
+                model="opus",
+                token_usage={"output": 1},
+            )
+        )
+
+    running = "This turn was still running when this commit was made. The rest of it is recorded in a later commit."
+    continued = "Continued from the interaction recorded in the previous commit, which the agent made while this turn was still running."
+    repo = GitRepo.init(tmp_path)
+    commit(
+        1,
+        [
+            {"role": "user", "content": "SHIP the fix"},
+            {"role": "agent", "content": "Running the check."},
+            {"role": TRACE_NOTE_ROLE, "content": running},
+        ],
+    )
+    commit(
+        2,
+        [
+            {"role": TRACE_NOTE_ROLE, "content": continued},
+            {"role": "agent", "content": "I'll report once CI finishes."},
+        ],
+    )
+    commit(
+        3,
+        [
+            {"role": TRACE_EVENT_ROLE, "content": "(background task completed)"},
+            {"role": "agent", "content": "DONE: CI is green."},
+        ],
+    )
+    commit(4, [{"role": "user", "content": "QUICK question"}, {"role": "agent", "content": "Short answer."}])
+    commit(
+        5,
+        [
+            {"role": TRACE_EVENT_ROLE, "content": "(background task completed)"},
+            {"role": "agent", "content": "ALSO: the deploy finished."},
+        ],
+    )
+    commit(6, [{"role": "user", "content": "LAST one"}, {"role": "agent", "content": "Final."}])
+
+    entries = log_page(build_dashboard(repo), view="timeline", limit=50)["entries"]
+    turns = {t["prompts"][0]: t for e in entries for t in e.get("turns", [])}
+    ship = turns["SHIP the fix"]
+    assert ship["later"]["0"]["text"] == "I'll report once CI finishes."
+    assert [ev["text"] for ev in ship["after_event"]["0"]] == ["DONE: CI is green."]
+    # A complete reply is followed into an event turn too; the next message ends the search.
+    assert [ev["text"] for ev in turns["QUICK question"]["after_event"]["0"]] == ["ALSO: the deploy finished."]
+    assert "after_event" not in turns["LAST one"]
+
+    probe = (
+        "const _r = renderLog; renderLog = () => { _r(); const out = {};"
+        " LOGPAGE.entries.forEach((c, i) => (c.turns || []).forEach(t => t.prompts.forEach((p, k) => {"
+        "   let box = null; const el = {querySelector: s => s === '.tanswer' ? null : {after: b => { box = b; }}};"
+        "   toggleAnswer({dataset: {ans: String(i), path: (t.path || []).join('.'), sec: String(t.sections[k])},"
+        "     closest: () => el, setAttribute: () => {}, textContent: ''});"
+        "   out[p] = box ? box.innerHTML : null; })));"
+        " $('commitlog').innerHTML += '@@' + JSON.stringify(out); };"
+    )
+    drawn = _render_log(entries, tmp_path, setup='LOGTAB = "timeline"; ' + probe)
+    answers = json.loads(drawn.split("@@", 1)[1])
+    box = answers["SHIP the fix"]
+    assert "the rest of the reply" in box and "report once CI finishes" in box
+    assert "woken by a background task" in box and "DONE: CI is green." in box
+    assert "not recorded yet" not in box
+
+
 def test_an_opened_answer_grows_with_the_page_and_has_no_scroll_bar_of_its_own(tmp_path):
     # Like an expanded commit, an opened answer is laid out in full in the page: no height cap
     # and no inner scroll bar, so every opened answer reads in the one page scroll.
@@ -3636,8 +3722,8 @@ def _two_people_merged(repo_dir) -> dict[str, str]:
 def test_the_timeline_of_two_people_working_at_once_on_merged_branches(tmp_path):
     # Two people talk to their own agents at the same time, commit separately on their own
     # branches, and both branches are merged. Every message is shown once, labelled with the
-    # person whose commit it went into, at the time it was asked (so the two people's messages
-    # interleave), pointing at that commit and, for a fold, at the right part. The merges carry
+    # person whose commit it went into, listed with that commit (each message keeps the time it
+    # was asked), pointing at that commit and, for a fold, at the right part. The merges carry
     # no messages of their own, so nothing appears twice. Also checked in headless Chrome on
     # the same repository: all six links opened the right commit or part and marked the
     # message, and filtering to one committer left only that person's messages.
@@ -3669,8 +3755,16 @@ def test_the_timeline_of_two_people_working_at_once_on_merged_branches(tmp_path)
     assert by_sha[ids["B2"]]["parts"][1]["subject"] == "<aGiTrack> bob two"
 
     out = _render_log(entries, tmp_path, setup='LOGTAB = "timeline"; ')
-    order = [out.index(word) for word in ("BOB-3", "ALICE-2b", "ALICE-2<", "BOB-2", "BOB-1", "ALICE-1")]
-    assert order == sorted(order)  # newest first, the two people's messages interleaved by time
+    # Newest first, each person's messages right under the commit they went into, never under
+    # the other person's commit made in between.
+    rows = re.findall(r'<div class="(?:entry[^"]*" data-i="(\d+)"|tprompt[^"]*" data-c="(\d+)")', out)
+    under = None
+    for commit, message in rows:
+        if commit:
+            under = commit
+        else:
+            assert message == under
+    assert len([m for _c, m in rows if m]) == 6
     assert out.count("bob</b> asked") == 3 and out.count("alice</b> asked") == 2
     assert out.count("alice</b> followed up") == 1
     assert out.count(f'<span class="tsha">{by_sha[ids["B2"]]["short"]}</span>') == 2
@@ -3943,13 +4037,12 @@ def _people_taking_turns_on_main(repo_dir) -> None:
     git("merge", "-q", "--no-ff", "-m", "Merge bob-work", "bob-work", who="carol", at=d + "10:45:00Z")
 
 
-def test_hovering_a_timeline_message_lights_its_own_commit_even_when_others_lie_between(tmp_path):
-    # Pointing at a message lights up the commit that INCLUDED it and that commit's other
-    # messages, never "the stretch of rail around it": with several people committing at once,
-    # someone else's commit (and their messages) routinely sits between a message and its own
-    # commit, so the lit items are not one block. Also checked in headless Chrome on the same
-    # repository at 1280 and 390 px with real mouse moves: all 10 messages lit exactly their own
-    # commit and its messages, 9 of them as split blocks.
+def test_a_timeline_message_sits_with_its_own_commit_when_others_commit_in_between(tmp_path):
+    # With several people committing at once, someone else's commit is often made between a
+    # message being sent and the commit it went into. Placed at the moment it was sent, the
+    # message then read as the reason for that other commit. Every message sits with the commit
+    # that included it (right below it, newest first), and pointing at it lights exactly that
+    # commit and its other messages, as one block.
     import json as _json
     import subprocess
 
@@ -3957,36 +4050,251 @@ def test_hovering_a_timeline_message_lights_its_own_commit_even_when_others_lie_
 
     repo_dir = tmp_path / "team"
     _people_taking_turns_on_main(repo_dir)
-    entries = _json.loads(RepoScope(GitRepo.discover(repo_dir)).get("/log", {}).body)["entries"]
-    html = _render_log(entries, tmp_path, setup='LOGTAB = "timeline"; ')
+    payload = _json.loads(RepoScope(GitRepo.discover(repo_dir)).get("/log", {"view": ["timeline"]}).body)
+    entries = payload["entries"]
+    html = _render_log(entries, tmp_path, setup="LOGTAB = 'timeline'; ", items=payload["items"])
 
-    # The rail in order: commits carry data-i, messages data-c (the commit they went into).
     rail = re.findall(r'<div class="(entry[^"]*|tprompt[^"]*)" data-(i|c)="(\d+)"', html)
     assert rail, html[:500]
     messages = [m.group(1).strip() for m in re.finditer(r'<div class="tbody md">(.*?)</div>', html, re.S)]
     messages = [re.sub(r"<[^>]+>", "", m).strip() for m in messages]
     assert len(messages) == sum(1 for _cls, kind, _n in rail if kind == "c") == 10
 
-    def lit_by(index: str) -> list[int]:
-        # What the hover handler selects: `.entry[data-i=N]` and `.tprompt[data-c=N]`.
-        return [pos for pos, (_cls, _kind, n) in enumerate(rail) if n == index]
-
-    split = 0
     message_at = iter(messages)
-    for pos, (_cls, kind, n) in enumerate(rail):
-        if kind != "c":
+    current = None
+    for _cls, kind, n in rail:
+        if kind == "i":
+            current = n
             continue
         text = next(message_at)
-        sha = entries[int(n)]["sha"]
         body = subprocess.run(
-            ["git", "-C", str(repo_dir), "log", "-1", "--format=%B", sha], capture_output=True, text=True
+            ["git", "-C", str(repo_dir), "log", "-1", "--format=%B", entries[int(n)]["sha"]],
+            capture_output=True,
+            text=True,
         ).stdout
         assert f"## User\n\n{text}\n" in body, (text, entries[int(n)]["subject"])
-        lit = lit_by(n)
-        assert pos in lit and sum(1 for p in lit if rail[p][1] == "i") == 1
-        split += any(b - a > 1 for a, b in zip(lit, lit[1:]))
-    assert split >= 5  # the highlight follows the commit, not the neighbourhood
+        assert n == current, (text, "is not under its own commit")
+        lit = [p for p, (_c, _k, m) in enumerate(rail) if m == n]
+        assert all(b - a == 1 for a, b in zip(lit, lit[1:]))  # one block
 
-    # And the page's hover handler keys on exactly that association.
+    # The same order without the server's row list (the page's own fallback).
+    assert re.findall(r'data-(?:i|c)="(\d+)"', _render_log(entries, tmp_path, setup="LOGTAB = 'timeline'; ")) == [
+        n for _c, _k, n in rail
+    ]
+
+    # The page's hover handler keys on the commit a message is shown with.
     page = render_html(_demo_repo(tmp_path / "demo"))
-    assert """'#commitlog .entry[data-i="'+i+'"], #commitlog .tprompt[data-c="'+i+'"]'""" in page
+    assert """'#commitlog .entry[data-i="'+i+'"], #commitlog .tprompt[data-own="'+i+'"]'""" in page
+
+
+def _trace_commit(repo, n, trace, session="s1", backend="codex"):
+    _write_lines(repo, "a.txt", n)
+    repo.commit(
+        build_agent_commit_message(
+            latest_prompt="x",
+            trace=trace,
+            backend=backend,
+            backend_session_id=session,
+            agitrack_session_id="sid",
+            model="m",
+            token_usage={"output": 1},
+        )
+    )
+
+
+_STILL_RUNNING = "This turn was still running when this commit was made. The rest of it is recorded in a later commit."
+_CONTINUED = (
+    "Continued from the interaction recorded in the previous commit, which the agent made while this turn"
+    " was still running."
+)
+
+
+def test_a_followup_sent_while_the_agent_worked_is_shown_with_the_commit_that_answers_it(tmp_path):
+    # The agent commits its own work mid-turn (here a price refresh) after the user has sent a
+    # follow-up about something else; that commit carries every message sent so far. The
+    # follow-up is answered in the record of the turn's rest, so the timeline lists it with that
+    # commit: under the mid-turn commit it read as the reason for a commit about something else
+    # (seen live). The turn's own prompt stays with the mid-turn commit, which is work on it.
+    from agitrack.commits.message import TRACE_NOTE_ROLE
+    from agitrack.metrics.web import log_page
+
+    repo = GitRepo.init(tmp_path)
+    _trace_commit(
+        repo,
+        1,
+        [
+            {"role": "user", "content": "UPDATE the price list"},
+            {"role": "user", "content": "ALSO no separate scrolling", "starts_turn": False},
+            {"role": "agent", "content": "I'll refresh the prices first."},
+            {"role": TRACE_NOTE_ROLE, "content": _STILL_RUNNING},
+        ],
+    )
+    _trace_commit(
+        repo, 2, [{"role": "user", "content": "OTHER talk"}, {"role": "agent", "content": "ok"}], session="s2"
+    )
+    _trace_commit(
+        repo,
+        3,
+        [
+            {"role": TRACE_NOTE_ROLE, "content": _CONTINUED},
+            {"role": "user", "content": "AND one more", "starts_turn": False},
+            {"role": "agent", "content": "DONE: prices refreshed and answers grow with the page."},
+        ],
+    )
+    page = log_page(build_dashboard(repo), view="timeline", limit=50)
+    entries = page["entries"]
+    first = next(e for e in entries if "UPDATE the price list" in e["message"])
+    last = next(e for e in entries if "DONE:" in e["message"])
+    turn = first["turns"][0]
+    assert turn["prompts"] == ["UPDATE the price list", "ALSO no separate scrolling"]
+    assert turn["owner"] == {"1": entries.index(last)}  # the follow-up, not the prompt
+    # Both are answered from the record of the turn's rest.
+    assert turn["later"]["0"]["text"].startswith("DONE:") and turn["later"]["1"]["text"].startswith("DONE:")
+
+    # Rows: each commit, then the messages shown with it.
+    def label(row):
+        index, seq = row
+        entry = entries[index]
+        if seq == 0:
+            return entry["short"]
+        return [p for t in entry["turns"] for p in t["prompts"]][seq - 1].split()[0]
+
+    shown = [label((i, seq)) for i, seq in page["items"]]
+    middle = next(e for e in entries if "OTHER talk" in e["message"])
+    assert shown[:-1] == [last["short"], "AND", "ALSO", middle["short"], "OTHER", first["short"], "UPDATE"]
+
+    out = _render_log(entries, tmp_path, setup="LOGTAB = 'timeline'; ", items=page["items"])
+    assert out.count(f'answered in <span class="tsha">{last["short"]}</span> →') == 1
+
+
+def test_show_answer_says_when_the_rest_of_a_reply_is_not_recorded_yet(tmp_path):
+    # A commit made mid-turn, with nothing recording the turn's rest yet: the reply it holds is
+    # only what the agent had said by then, and the answer box says so.
+    from agitrack.commits.message import TRACE_NOTE_ROLE
+    from agitrack.metrics.web import log_page, shell_html
+
+    repo = GitRepo.init(tmp_path)
+    _trace_commit(
+        repo,
+        1,
+        [
+            {"role": "user", "content": "FIX it"},
+            {"role": "user", "content": "QUICKLY", "starts_turn": False},
+            {"role": "agent", "content": "I'll fix it now."},
+            {"role": TRACE_NOTE_ROLE, "content": _STILL_RUNNING},
+        ],
+    )
+    turn = log_page(build_dashboard(repo), view="timeline")["entries"][0]["turns"][0]
+    assert turn["unfinished"] == [0, 1] and "later" not in turn and "owner" not in turn
+    html = shell_html(_seeded(tmp_path / "s"))
+    assert "the rest of its reply is not recorded yet" in html and "had said so far" in html
+
+
+def test_show_answer_finds_the_rest_of_a_reply_an_older_version_cut_short(tmp_path):
+    # An older aGiTrack wrote no "still running" note: a commit made mid-turn carries the agent's
+    # early words ("I'll revise Figure 2") as if they were the reply, and the record of the rest
+    # repeats the message with the real reply. The later reply is attached even though the
+    # message's own record looks complete; a message answered once is left alone.
+    from agitrack.metrics.web import log_page
+
+    repo = GitRepo.init(tmp_path)
+    _trace_commit(
+        repo, 1, [{"role": "user", "content": "REVISE figure 2"}, {"role": "agent", "content": "I'll revise it."}]
+    )
+    _trace_commit(repo, 2, [{"role": "user", "content": "SEPARATE question"}, {"role": "agent", "content": "answer"}])
+    _trace_commit(
+        repo,
+        3,
+        [{"role": "user", "content": "REVISE figure 2"}, {"role": "agent", "content": "Figure 2 now shows both."}],
+    )
+    entries = log_page(build_dashboard(repo), view="timeline")["entries"]
+    turns = {t["prompts"][0]: t for e in entries for t in e.get("turns", [])}
+    assert turns["REVISE figure 2"]["later"]["0"]["text"] == "Figure 2 now shows both."
+    assert "later" not in turns["SEPARATE question"] and "unfinished" not in turns["SEPARATE question"]
+
+
+def test_a_commit_holding_two_backends_turns_names_which_agent_asked_and_answered(tmp_path, monkeypatch):
+    # Claude and Codex worked alternately on one repository: Claude's own commit folded a Codex
+    # turn whose edits were still uncommitted, so the commit row shows Claude's subject and model
+    # above a Codex message (seen live). Each message now names its backend, and its answer says
+    # which agent replied. The Codex turn ended on a usage limit before any final reply, which an
+    # older aGiTrack did not record: its early words ("I'll revise Figure 2") read as the whole
+    # reply. The local rollout says why it stopped, and the answer box says so.
+    from agitrack.metrics.web import log_page
+    from datetime import datetime
+
+    from agitrack.transcripts import codex
+
+    started = "2026-11-20T23:34:00Z"
+    epoch = int(datetime.fromisoformat(started.replace("Z", "+00:00")).timestamp())
+    monkeypatch.setattr(
+        codex, "turn_errors", lambda session: {epoch: "You have hit your usage limit."} if session == "cx" else {}
+    )
+
+    repo = GitRepo.init(tmp_path)
+    _write_lines(repo, "a.txt", 3)
+    repo.commit(
+        "Claude's work\n\n"
+        "* claude part\n\n# Interaction Trace\n\n## User\n\nCLAUDE question\n\n## Agent\n\nCLAUDE answer\n\n"
+        "# aGiTrack Metadata\ncommit_type: agent\nbackend: claude\nmodel: opus\nbackend_session_id: cl\n"
+        "agent_started_at: 2026-11-20T23:40:00Z\ntokens_since_last_commit_output: 10\n\n"
+        "* codex part\n\n# Interaction Trace\n\n## User\n\nCODEX question\n\n## Agent\n\nI'll revise Figure 2.\n\n"
+        "# aGiTrack Metadata\ncommit_type: agent\nbackend: codex\nmodel: gpt\nbackend_session_id: cx\n"
+        f"agent_started_at: {started}\ntokens_since_last_commit_output: 5\n"
+    )
+    entries = log_page(build_dashboard(repo), view="timeline")["entries"]
+    turns = {t["prompts"][0]: t for t in entries[0]["turns"]}
+    assert turns["CODEX question"]["ended"] == {"0": "You have hit your usage limit."}
+    assert "ended" not in turns["CLAUDE question"]
+
+    probe = (
+        "const _r = renderLog; renderLog = () => { _r(); const out = {};"
+        " LOGPAGE.entries.forEach((c, i) => (c.turns || []).forEach(t => t.prompts.forEach((p, k) => {"
+        "   let box = null; const el = {querySelector: s => s === '.tanswer' ? null : {after: b => { box = b; }}};"
+        "   toggleAnswer({dataset: {ans: String(i), path: (t.path || []).join('.'), sec: String(t.sections[k])},"
+        "     closest: () => el, setAttribute: () => {}, textContent: ''});"
+        "   out[p] = box ? box.innerHTML : null; })));"
+        " $('commitlog').innerHTML += '@@' + JSON.stringify(out); };"
+    )
+    drawn = _render_log(entries, tmp_path, setup='LOGTAB = "timeline"; ' + probe)
+    page, answers = drawn.split("@@", 1)
+    answers = json.loads(answers)
+    assert ">codex · gpt</span>" in page and ">claude · opus</span>" in page
+    assert "claude replied" in answers["CLAUDE question"] and "CLAUDE answer" in answers["CLAUDE question"]
+    codex_box = answers["CODEX question"]
+    assert "codex had said so far" in codex_box and "the turn ended without a final reply" in codex_box
+    assert "codex reported: You have hit your usage limit." in codex_box
+
+
+def test_codex_turn_errors_reads_a_turn_ended_before_any_final_reply(tmp_path, monkeypatch):
+    from datetime import datetime
+
+    from agitrack.transcripts import codex
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    session = "01a1f96b-eb01-7db3-a4d2-1e1c650959fd"
+    folder = tmp_path / "sessions" / "2026" / "11" / "20"
+    folder.mkdir(parents=True)
+    rows = [
+        {"timestamp": "2026-11-20T23:28:16.519Z", "type": "event_msg", "payload": {"type": "task_started"}},
+        {
+            "timestamp": "2026-11-20T23:32:18.657Z",
+            "type": "event_msg",
+            "payload": {"type": "task_complete", "last_agent_message": "Figure 2 now shows it."},
+        },
+        {"timestamp": "2026-11-20T23:34:00.327Z", "type": "event_msg", "payload": {"type": "task_started"}},
+        {
+            "timestamp": "2026-11-20T23:36:34.776Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "last_agent_message": None,
+                "error": {"message": "You have hit your usage limit.", "codex_error_info": "usage_limit_exceeded"},
+            },
+        },
+    ]
+    path = folder / f"rollout-2026-11-20T14-46-01-{session}.jsonl"
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    at = int(datetime.fromisoformat("2026-11-20T23:34:00+00:00").timestamp())
+    assert codex.turn_errors(session) == {at: "You have hit your usage limit."}
+    assert codex.turn_errors("missing") == {}

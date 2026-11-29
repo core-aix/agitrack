@@ -92,7 +92,7 @@ def read_cache() -> Iterator[None]:
 # stage: its own state (.agitrack) and the backends' local config/state (.claude, .codex,
 # .opencode). These belong to the tooling, not the user's source, so they must never appear in
 # the "stage these new files?" prompt (the user shouldn't be asked to commit an agent's folder).
-_NEVER_STAGE_PREFIXES = (".agitrack/", ".claude/", ".codex/", ".opencode/")
+_NEVER_STAGE_PREFIXES = (".agitrack/", ".claude/", ".codex/", ".opencode/", ".agents/")
 
 # git's per-repo comment character while aGiTrack manages the repo. See
 # GitRepo.ensure_comment_char_preserves_headings for why it is not "#" and not "auto".

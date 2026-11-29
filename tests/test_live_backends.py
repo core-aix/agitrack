@@ -48,7 +48,7 @@ def _codex_smoke_model() -> str | None:
     return smallest_model("codex", list_available_models("codex"))
 
 
-_SMOKE_MODELS = {"claude": "claude-haiku-4-5-20251001", "codex": _codex_smoke_model(), "opencode": None}
+_SMOKE_MODELS = {"agy": None, "claude": "claude-haiku-4-5-20251001", "codex": _codex_smoke_model(), "opencode": None}
 
 
 def _backend_or_skip(name, tmp_path):

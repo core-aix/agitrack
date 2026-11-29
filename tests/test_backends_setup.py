@@ -219,29 +219,32 @@ def test_ensure_installed_backend_quit_raises():
 
 
 def test_select_default_backend_shows_status_and_skips_with_enter():
-    # Both already installed: every line shows "installed", no install is offered, Enter is
-    # not even needed (nothing uninstalled). Default is the first.
+    # All already installed: every line shows "installed", no install is offered, Enter is
+    # not even needed (nothing uninstalled). Default is the first in alphabetical order.
+    from agitrack.backends.proxy_agents import available_backends
+
     config = MagicMock()
     lines = []
     with patch("agitrack.backends.setup.backend_installed", return_value=True):
         result = select_default_backend(config, input_fn=lambda _: "", output_fn=lines.append)
-    assert result == "claude"
+    assert result == available_backends()[0]
     assert any("claude (installed)" in line for line in lines)
     assert any("opencode (installed)" in line for line in lines)
+    assert any("agy (installed)" in line for line in lines)
 
 
 def test_select_default_backend_picking_uninstalled_installs_and_selects_it():
-    # claude installed, the rest not: picking '2' installs that backend AND makes it the default
-    # — the single prompt's number is the default choice, not a separate install offer. The
-    # expected name comes from the (alphabetical) registry so a new backend renumbers safely.
+    # First backend installed, the rest not: picking '2' installs that backend AND makes it the
+    # default — the single prompt's number is the default choice, not a separate install offer.
+    # Names come from the (alphabetical) registry so a new backend renumbers safely.
     from agitrack.backends.proxy_agents import available_backends
 
-    second = available_backends()[1]
+    first, second = available_backends()[:2]
     installs = []
     config = MagicMock()
 
     def fake_installed(name):
-        return name == "claude" or name in installs
+        return name == first or name in installs
 
     # "2" picks the backend; "y" confirms the install, which is no longer implicit — typing a
     # number used to run `curl … | bash` immediately.
@@ -259,6 +262,9 @@ def test_select_default_backend_picking_uninstalled_installs_and_selects_it():
 
 def test_select_default_backend_none_installed_pick_installs_chosen():
     # Nothing installed: picking '1' installs that backend and makes it the default.
+    from agitrack.backends.proxy_agents import available_backends
+
+    first = available_backends()[0]
     installs = []
     config = MagicMock()
 
@@ -273,14 +279,16 @@ def test_select_default_backend_none_installed_pick_installs_chosen():
             output_fn=lambda _: None,
             install_fn=lambda name, input_fn, output_fn: installs.append(name) or True,
         )
-    assert installs == ["claude"]
-    assert result == "claude"
-    assert config.default_backend == "claude"
+    assert installs == [first]
+    assert result == first
+    assert config.default_backend == first
 
 
 def test_select_default_backend_skip_when_none_installed_defaults_to_first():
     # User presses Enter without installing: default falls back to the first listed; the
     # launch-time gate will offer to install it later.
+    from agitrack.backends.proxy_agents import available_backends
+
     config = MagicMock()
     with patch("agitrack.backends.setup.backend_installed", return_value=False):
         result = select_default_backend(
@@ -289,7 +297,7 @@ def test_select_default_backend_skip_when_none_installed_defaults_to_first():
             output_fn=lambda _: None,
             install_fn=lambda name, input_fn, output_fn: pytest.fail("nothing should be installed on skip"),
         )
-    assert result == "claude"
+    assert result == available_backends()[0]
 
 
 # ---------------------------------------------------------------------------
