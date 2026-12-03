@@ -23,6 +23,9 @@ from agitrack.metrics import hub
 def _isolated_registry(tmp_path, monkeypatch):
     """Keep every test out of the developer's real ~/.agitrack/repos.json."""
     monkeypatch.setenv("AGITRACK_CONFIG_DIR", str(tmp_path / "config"))
+    # Routing tests assert WHERE a navigation lands, so the view choice is given all the time it
+    # needs; how slow probes are answered has its own tests (which set the budget themselves).
+    monkeypatch.setattr(hub, "_CHOOSE_BUDGET_SECONDS", 30.0)
 
 
 def _repo(tmp_path: Path, name: str, *, armed: bool = True) -> GitRepo:
@@ -1574,3 +1577,114 @@ def test_a_folder_taken_off_the_served_list_stops_being_watched(tmp_path, monkey
     watcher.join(timeout=5)
     assert not watcher.is_alive()
     assert stop.is_set() and not mounts.is_open("slug")
+
+
+# --- never a blank tab while the hub works -------------------------------------------------------
+
+
+def test_a_slow_view_choice_answers_at_once_with_a_page_that_finishes_the_redirect(tmp_path, monkeypatch):
+    # Reported: opening a repository sometimes showed a blank page for a while. Choosing the view
+    # asks git whether anything is tracked and, if not, whether sessions exist to reconstruct
+    # (2.3 s measured on aGiTrack's own repository), and the redirect waited for all of it.
+    import threading
+
+    _repo(tmp_path, "proj")
+    entry = repo_registry.remember(tmp_path / "proj")
+    release = threading.Event()
+    monkeypatch.setattr(hub, "_has_tracked_tokens", lambda d: release.wait(10) and False)
+    monkeypatch.setattr(hub, "_has_backtrace", lambda d: True)
+    monkeypatch.setattr(hub, "_CHOOSE_BUDGET_SECONDS", 0.0)
+    router = hub.HubRouter()
+
+    page = router.get(hub.choose_path(entry.slug), {})
+    assert page.status == 200 and page.content_type.startswith("text/html")
+    body = page.body.decode()
+    assert 'id="preboot"' in body or "id='preboot'" in body
+    assert f"/go/{entry.slug}/?resolve=1" in body
+
+    monkeypatch.setattr(hub, "_CHOOSE_RESOLVE_WAIT_SECONDS", 0.0)
+    assert json.loads(router.get(hub.choose_path(entry.slug), {"resolve": ["1"]}).body) == {"ready": False}
+    monkeypatch.setattr(hub, "_CHOOSE_RESOLVE_WAIT_SECONDS", 10.0)
+    release.set()
+    answer = json.loads(router.get(hub.choose_path(entry.slug), {"resolve": ["1"]}).body)
+    assert answer == {"ready": True, "url": f"/b/{entry.slug}/"}
+
+
+def test_a_backtrace_being_built_serves_a_loading_page_at_once(tmp_path, monkeypatch):
+    # The reconstruction used to be built INSIDE the request for the page: a blank tab for as
+    # long as it took (minutes on a long history). The page now answers at once and polls.
+    import threading
+
+    _repo(tmp_path, "proj")
+    entry = repo_registry.remember(tmp_path / "proj")
+    release = threading.Event()
+
+    class _Scope:
+        def get(self, path, query):
+            from agitrack.metrics.routing import json_response
+
+            return json_response({"path": path, "built": True})
+
+    def slow_build(self, slug, directory, progress=None):
+        progress(2, 5, "exporting")
+        release.wait(10)
+        return _Scope()
+
+    monkeypatch.setattr(hub._Mounts, "_build_backtrace", slow_build)
+    router = hub.HubRouter()
+
+    page = router.get(f"/b/{entry.slug}/", {})
+    assert page.status == 200 and b"reconstructing proj" in page.body and b"build-progress" in page.body
+
+    status = json.loads(router.get(f"/b/{entry.slug}/build-progress", {}).body)
+    for _ in range(100):
+        if status.get("phase") == "exporting":
+            break
+        import time
+
+        time.sleep(0.01)
+        status = json.loads(router.get(f"/b/{entry.slug}/build-progress", {}).body)
+    assert status["building"] is True and (status["done"], status["total"]) == (2, 5)
+
+    # Data an already-open tab asks for still waits for the build, then gets the real answer.
+    answers: list = []
+    waiter = threading.Thread(target=lambda: answers.append(router.get(f"/b/{entry.slug}/data", {})))
+    waiter.start()
+    release.set()
+    waiter.join(10)
+    assert json.loads(answers[0].body) == {"path": "/data", "built": True}
+    assert json.loads(router.get(f"/b/{entry.slug}/build-progress", {}).body) == {"ready": True}
+    assert json.loads(router.get(f"/b/{entry.slug}/", {}).body) == {"path": "/", "built": True}
+
+
+def test_a_failed_backtrace_build_is_reported_and_retried(tmp_path, monkeypatch):
+    _repo(tmp_path, "proj")
+    entry = repo_registry.remember(tmp_path / "proj")
+    calls: list[int] = []
+
+    def broken(self, slug, directory, progress=None):
+        calls.append(1)
+        raise ValueError("no transcripts readable")
+
+    monkeypatch.setattr(hub._Mounts, "_build_backtrace", broken)
+    router = hub.HubRouter()
+    router.get(f"/b/{entry.slug}/", {})
+    mounts = router.mounts
+    for _ in range(200):
+        if not mounts._building:
+            break
+        import time
+
+        time.sleep(0.01)
+    # The loading page shows the error instead of reloading into the same failure forever...
+    status = json.loads(router.get(f"/b/{entry.slug}/build-progress", {}).body)
+    assert status == {"ready": False, "building": False, "error": "ValueError: no transcripts readable"}
+    # ...and asking for the page again (a reload) tries once more.
+    router.get(f"/b/{entry.slug}/", {})
+    for _ in range(200):
+        if len(calls) == 2:
+            break
+        import time
+
+        time.sleep(0.01)
+    assert len(calls) == 2
