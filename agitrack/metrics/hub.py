@@ -160,6 +160,48 @@ def _has_backtrace(directory: Path) -> bool:
 _UNSERVED_CHECK_SECONDS = 5.0
 
 
+class _BacktraceBuild:
+    """One reconstruction being built on its own thread, and how far it has got."""
+
+    def __init__(self, slug: str, directory: Path) -> None:
+        self.slug = slug
+        self.directory = directory
+        self.done = threading.Event()
+        self.error = ""
+        self.started = time.monotonic()
+        self._progress: tuple[int, int, str] = (0, 0, "starting")
+
+    def note(self, done: int, total: int, phase: str) -> None:
+        self._progress = (done, total, phase)
+
+    def snapshot(self) -> dict:
+        done, total, phase = self._progress
+        return {
+            "done": done,
+            "total": total,
+            "phase": phase,
+            "error": self.error,
+            "elapsed": round(time.monotonic() - self.started, 1),
+        }
+
+
+# The pages a browser NAVIGATES to. While a reconstruction is being built these get the loading
+# page at once; every other route (the data a page fetches, which an already-open tab keeps
+# asking for) waits for the build, as it always did.
+_PAGE_PATHS = frozenset({"/", "/index.html", "/story", "/learn"})
+
+
+class _BuildingBacktrace:
+    """Stands in for a backtrace scope while it is still being built: the page is a loading
+    screen that shows the build's progress and reloads itself once the reconstruction is ready."""
+
+    def __init__(self, build: _BacktraceBuild) -> None:
+        self.build = build
+
+    def get(self, path: str, query: dict[str, list[str]]) -> Response | None:
+        return html_response(_building_html(self.build.directory.name))
+
+
 class _Mounts:
     """The scopes the hub is serving, built on demand and kept.
 
@@ -175,6 +217,10 @@ class _Mounts:
         # Per-directory live reconstruction state, so a backtrace mount keeps up with new sessions
         # exactly as the standalone daemon does.
         self._backtrace_live: dict[str, dict] = {}
+        # Reconstructions being built right now, by slug (see :meth:`backtrace`).
+        self._building: dict[str, _BacktraceBuild] = {}
+        # The last build that failed, by slug, until the page is asked for again.
+        self._failed: dict[str, str] = {}
 
     def directory_for(self, slug: str) -> Path | None:
         entry = repo_registry.find(slug)
@@ -213,21 +259,72 @@ class _Mounts:
         live = self._backtrace_live.get(slug)
         return pending_work(directory, (live or {}).get("view"))
 
-    def backtrace(self, slug: str):
+    def backtrace(self, slug: str, *, wait: bool = True):
+        """The backtrace scope for *slug*, building it the first time.
+
+        The reconstruction takes seconds on a short history and minutes on a long one, so it is
+        built on its own thread. With *wait* the call blocks until it is ready (a data request
+        from a page that is already open, or a POST); without it, a build still running answers
+        with a :class:`_BuildingBacktrace` placeholder, so the page itself can be served at
+        once. It used to be built INSIDE the request for the page, which left the browser on a
+        blank tab for the whole reconstruction."""
         with self._lock:
             scope = self._backtrace.get(slug)
             if scope is not None:
                 return scope
-        directory = self.directory_for(slug)
-        if directory is None:
-            return None
-        # Built OUTSIDE the lock: a reconstruction can take a while on a long history, and holding
-        # the mount lock through it would stall every other repository's requests.
-        scope = self._build_backtrace(slug, directory)
+            build = self._building.get(slug)
+            if build is None:
+                # Asking for the page again is how a failed build is retried.
+                self._failed.pop(slug, None)
+                directory = self.directory_for(slug)
+                if directory is None:
+                    return None
+                build = _BacktraceBuild(slug, directory)
+                self._building[slug] = build
+                # Built OFF the lock and off the request: holding the mount lock through a long
+                # reconstruction would stall every other repository's requests.
+                threading.Thread(
+                    target=self._run_build, args=(build,), daemon=True, name=f"agitrack-backtrace-build-{slug}"
+                ).start()
+        if not wait:
+            return _BuildingBacktrace(build)
+        build.done.wait()
         with self._lock:
-            return self._backtrace.setdefault(slug, scope)
+            scope = self._backtrace.get(slug)
+        if scope is None:
+            raise RuntimeError(build.error or "the reconstruction did not finish")
+        return scope
 
-    def _build_backtrace(self, slug: str, directory: Path):
+    def _run_build(self, build: "_BacktraceBuild") -> None:
+        try:
+            scope = self._build_backtrace(build.slug, build.directory, progress=build.note)
+            with self._lock:
+                # Not if the mount was dropped (`agitrack stop`) while it was being built.
+                if self._building.get(build.slug) is build:
+                    self._backtrace.setdefault(build.slug, scope)
+        except Exception as exc:  # shown on the loading page; asking for the page again retries
+            build.error = f"{type(exc).__name__}: {exc}"
+            with self._lock:
+                if self._building.get(build.slug) is build:
+                    self._failed[build.slug] = build.error
+        finally:
+            with self._lock:
+                if self._building.get(build.slug) is build:
+                    del self._building[build.slug]
+            build.done.set()
+
+    def build_status(self, slug: str) -> dict:
+        """How far the backtrace for *slug* has got: what its loading page polls."""
+        with self._lock:
+            if slug in self._backtrace:
+                return {"ready": True}
+            build = self._building.get(slug)
+            failed = self._failed.get(slug, "")
+        if build is None:
+            return {"ready": False, "building": False, "error": failed}
+        return {"ready": False, "building": True, **build.snapshot()}
+
+    def _build_backtrace(self, slug: str, directory: Path, progress=None):
         from agitrack.metrics.backtrace import (
             BacktraceScope,
             _clear_progress,
@@ -237,13 +334,18 @@ class _Mounts:
             build_backtrace,
         )
 
+        def report(done: int, total: int, phase: str) -> None:
+            _write_progress(directory, done, total, phase)
+            if progress is not None:
+                progress(done, total, phase)
+
         sources = _discover(directory)
         memo: dict[str, tuple[tuple, dict]] = {}
         view = build_backtrace(
             directory,
             sources=sources,
             memo=memo,
-            progress=lambda done, total, phase: _write_progress(directory, done, total, phase),
+            progress=report,
         )
         _clear_progress(directory)
         stop = threading.Event()
@@ -279,13 +381,15 @@ class _Mounts:
                 self.drop(slug)
                 return
 
-    def scope(self, view: str, slug: str):
-        return self.active(slug) if view == repo_registry.ACTIVE else self.backtrace(slug)
+    def scope(self, view: str, slug: str, *, wait: bool = True):
+        return self.active(slug) if view == repo_registry.ACTIVE else self.backtrace(slug, wait=wait)
 
     def drop(self, slug: str) -> None:
         with self._lock:
             self._active.pop(slug, None)
             self._backtrace.pop(slug, None)
+            self._building.pop(slug, None)
+            self._failed.pop(slug, None)
             live = self._backtrace_live.pop(slug, None)
         stop = (live or {}).get("stop")
         if stop is not None:
@@ -470,6 +574,58 @@ def _float_param(query: dict[str, list[str]], name: str, *, maximum: float = 10.
     return min(max(value, 0.0), maximum)
 
 
+# How long a navigation waits for the view choice before it answers with the "opening..." page
+# instead. Short: an answer the browser can paint beats a redirect that arrives later.
+_CHOOSE_BUDGET_SECONDS = 0.35
+# How long the "opening..." page's own request waits for the choice before asking again.
+_CHOOSE_RESOLVE_WAIT_SECONDS = 10.0
+# A finished choice is kept this long, so the "opening..." page that started it finds it.
+_CHOOSE_KEEP_SECONDS = 30.0
+
+
+class _ViewChooser:
+    """:func:`preferred_view`, run off the request, at most once at a time per directory."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._running: dict[Path, threading.Event] = {}
+        self._results: dict[Path, tuple[float, str]] = {}
+
+    def choose(self, directory: Path, *, wait: float) -> str | None:
+        """The view for *directory*, or None when it is not decided within *wait* seconds (it
+        goes on being decided, and a later call picks the answer up)."""
+        with self._lock:
+            now = time.monotonic()
+            for key, (at, _) in list(self._results.items()):
+                if now - at > _CHOOSE_KEEP_SECONDS:
+                    del self._results[key]
+            done = self._running.get(directory)
+            if done is None:
+                # A fresh decision whenever none is running: a kept answer only serves the page
+                # waiting for it, never the next navigation (the user may have switched views).
+                self._results.pop(directory, None)
+                done = threading.Event()
+                self._running[directory] = done
+                threading.Thread(
+                    target=self._decide, args=(directory, done), daemon=True, name="agitrack-choose-view"
+                ).start()
+        done.wait(wait)
+        with self._lock:
+            found = self._results.get(directory)
+        return found[1] if found else None
+
+    def _decide(self, directory: Path, done: threading.Event) -> None:
+        try:
+            view = preferred_view(directory)
+        except Exception:
+            view = repo_registry.ACTIVE  # a probe that broke must not leave the page waiting
+        with self._lock:
+            self._results[directory] = (time.monotonic(), view)
+            if self._running.get(directory) is done:
+                del self._running[directory]
+        done.set()
+
+
 class HubRouter:
     """Turns a request path into the right scope's answer.
 
@@ -480,6 +636,7 @@ class HubRouter:
     def __init__(self) -> None:
         self.mounts = _Mounts()
         self.clients = _Clients()
+        self._chooser = _ViewChooser()
 
     def get(self, path: str, query: dict[str, list[str]]) -> Response | None:
         if path in ("", "/"):
@@ -505,7 +662,13 @@ class HubRouter:
             entry = repo_registry.find(slug)
             if entry is None:
                 return self._unknown_repo(slug)
-            return redirect(mount_path(slug, preferred_view(entry.directory), subpath))
+            if (query.get("resolve") or [""])[0]:
+                # The "opening..." page asking where to go, now that the choice may be ready.
+                view = self._chooser.choose(entry.directory, wait=_CHOOSE_RESOLVE_WAIT_SECONDS)
+                if view is None:
+                    return json_response({"ready": False})
+                return json_response({"ready": True, "url": mount_path(slug, view, subpath)})
+            return self._go(slug, entry.directory, subpath)
         mount = split_mount(path)
         if mount is None:
             return None
@@ -518,7 +681,10 @@ class HubRouter:
             # one level too high. Redirect rather than serve, so the address bar agrees with the
             # links the page draws.
             return redirect(mount_path(slug, view))
-        scope = self.mounts.scope(view, slug)
+        if view == repo_registry.BACKTRACE and subpath == "/build-progress":
+            return json_response(self.mounts.build_status(slug))
+        # A PAGE never waits for a reconstruction being built: it gets a loading screen at once.
+        scope = self.mounts.scope(view, slug, wait=subpath not in _PAGE_PATHS)
         if scope is None:
             return self._unknown_repo(slug)
         if subpath in ("/", "/index.html"):
@@ -565,7 +731,21 @@ class HubRouter:
         if not entries:
             return html_response(_no_repos_html())
         entry = next((e for e in entries if e.slug in listed), entries[0])
-        return redirect(mount_path(entry.slug, preferred_view(entry.directory)))
+        return self._go(entry.slug, entry.directory, "")
+
+    def _go(self, slug: str, directory: Path, subpath: str) -> Response:
+        """Redirect to *slug* in the view that suits it, or, when deciding that is slow, answer
+        at once with an "opening..." page that finishes the redirect itself.
+
+        Choosing the view asks the repository whether anything is tracked and, when nothing is,
+        whether agent sessions exist to reconstruct (2.3 s measured on this repository; a
+        `git log --all --grep` that finds nothing walks every commit of a large history). The
+        browser showed a blank tab for all of it."""
+        view = self._chooser.choose(directory, wait=_CHOOSE_BUDGET_SECONDS)
+        if view is not None:
+            return redirect(mount_path(slug, view, subpath))
+        resolve = choose_path(slug, subpath) + "?resolve=1"
+        return html_response(_opening_html(directory.name, resolve))
 
     def repo_list(self) -> list[dict]:
         """Every repository the hub can switch to, most recently used first (see
@@ -735,6 +915,78 @@ def _page(title: str, body: str) -> str:
         "p{line-height:1.6}code{background:var(--panel2);padding:1px 6px;color:var(--phosphor)}"
         "</style></head><body><div class='box'>" + body + "</div></body></html>"
     )
+
+
+def _waiting_page(title: str, heading: str, script: str) -> str:
+    """A page that paints at once (dark, a spinner, what is happening) and then finishes the job
+    from its own script, so the browser never sits on a blank tab while the hub works."""
+    from agitrack.metrics.web import PREBOOT_CSS
+
+    return (
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+        f"<title>aGiTrack - {_escape(title)}</title>{PREBOOT_CSS}"
+        "<style>#preboot .pberr{color:#ff6b6b;font-size:13px;max-width:60ch}"
+        "#preboot a{color:#3dffa0}</style></head><body>"
+        "<div id='preboot'><span class='pbspin'></span>"
+        f"<div id='pbhead'>{_escape(heading)}</div>"
+        "<div class='pbsub' id='pbsub'></div></div>"
+        f"<script>{script}</script></body></html>"
+    )
+
+
+def _escape(text: str) -> str:
+    import html
+
+    return html.escape(text, quote=True)
+
+
+def _opening_html(name: str, resolve_url: str) -> str:
+    """Shown while the hub decides which view suits a repository (see `HubRouter._go`)."""
+    script = (
+        "const RESOLVE = " + json.dumps(resolve_url) + ";\n"
+        """const sub = document.getElementById("pbsub");
+sub.textContent = "deciding whether to show its tracked history or a reconstruction";
+async function ask(){
+  try{
+    const r = await fetch(RESOLVE, {cache: "no-store"});
+    const answer = await r.json();
+    if(answer.ready && answer.url){ location.replace(answer.url); return; }
+  }catch(e){ sub.textContent = "waiting for the dashboard to answer"; }
+  setTimeout(ask, 500);
+}
+ask();"""
+    )
+    return _waiting_page(name, f"opening {name}\u2026", script)
+
+
+def _building_html(name: str) -> str:
+    """Shown while a repository's reconstruction is built: real progress, then the page."""
+    script = """const head = document.getElementById("pbhead"), sub = document.getElementById("pbsub");
+const PHASES = {discovering: "finding this folder's agent sessions", exporting: "reading the sessions",
+                done: "putting the page together", starting: "starting"};
+async function poll(){
+  let wait = 600;
+  try{
+    const r = await fetch("build-progress", {cache: "no-store"});
+    const s = await r.json();
+    if(s.ready){ location.reload(); return; }
+    if(s.error){
+      head.textContent = "the reconstruction failed";
+      sub.className = "pberr";
+      sub.textContent = s.error + " (reloading the page tries again)";
+      return;
+    }
+    if(!s.building){ location.reload(); return; }   // nothing running: asking for the page starts it
+    let line = PHASES[s.phase] || s.phase || "working";
+    if(s.total) line += ": " + s.done + " of " + s.total;
+    if(s.elapsed >= 3) line += " \u00b7 " + Math.round(s.elapsed) + " s";
+    sub.textContent = line;
+  }catch(e){ sub.textContent = "waiting for the dashboard to answer"; wait = 1500; }
+  setTimeout(poll, wait);
+}
+poll();"""
+    return _waiting_page(name, f"reconstructing {name}'s agent history\u2026", script)
 
 
 def _no_repos_html() -> str:

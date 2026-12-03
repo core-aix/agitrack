@@ -449,6 +449,12 @@ def _shim(*, base: str, files_index: dict[str, int], page: str, site_root: str) 
       if (reset) reset.addEventListener("click", function(e){{
         e.preventDefault(); e.stopImmediatePropagation(); showNote();
       }}, true);
+      // Exporting the interaction log reads the whole history from a live dashboard; a
+      // snapshot ships only the pages it pre-rendered, so it explains instead of half-working.
+      var exportBtn = document.getElementById("exportlog");
+      if (exportBtn) exportBtn.addEventListener("click", function(e){{
+        e.preventDefault(); e.stopImmediatePropagation(); showNote();
+      }}, true);
     }}
     // The DASHBOARD's baked data is scoped to the last 30 days — make its (disabled) range
     // dropdown say so instead of claiming "all time". The story page has the same control
