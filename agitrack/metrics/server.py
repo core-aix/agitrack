@@ -233,6 +233,13 @@ class RepoScope:
                         at_commit=_int(query, "at", -1) if _int(query, "at", -1) >= 0 else None,
                     )
                 )
+        if path == "/export-log":
+            # Every user-agent interaction behind the log, with timestamps, as a download
+            # (agitrack/metrics/interaction_log.py). The dashboard's export dialog chooses what
+            # goes in. Pending turns join the HEAD view the same way they join the log.
+            from agitrack.metrics.interaction_log import export_response
+
+            return export_response(self._dashboard(ref), query, repo_name=self.repo_name)
         if path == "/diff":
             # This commit's file diffs, straight from the local clone — so the dashboard shows
             # changes without GitHub. The sha is validated as a hex id in commit_diff. A person

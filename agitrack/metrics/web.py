@@ -2136,6 +2136,22 @@ h2.section::before{content:"# ";color:var(--amber)}
 .allans{font:inherit;font-size:12.5px;color:var(--ops);background:none;border:0;border-bottom:1px solid rgba(103,184,214,.35);
   padding:0 1px;cursor:pointer;margin-left:auto;white-space:nowrap}
 .allans:hover{color:var(--ink);background:var(--ops)}
+/* "export log..." takes the auto margin, so "show all answers" sits right beside it. */
+.exportbtn ~ .allans{margin-left:14px}
+/* The export dialog: what to put in the downloaded log (shares the hub dialog's frame). */
+.exportmodal .hm-box{max-width:560px}
+.exportmodal fieldset{border:1px solid var(--line);margin:0 0 12px;padding:8px 12px 10px}
+.exportmodal legend{font-size:11px;color:var(--amber);letter-spacing:.6px;text-transform:uppercase;padding:0 6px}
+.exportmodal label{display:flex;align-items:baseline;gap:8px;color:var(--fg);font-size:13px;line-height:1.7;cursor:pointer}
+.exportmodal label small{color:var(--fg-dim);font-size:11.5px}
+.exportmodal .ex-grid{display:grid;grid-template-columns:1fr 1fr;gap:0 16px}
+.exportmodal input{accent-color:var(--phosphor)}
+.exportmodal .ex-actions{display:flex;gap:10px;align-items:center;justify-content:flex-end;margin-top:6px}
+.exportmodal .ex-status{margin-right:auto;font-size:12px;color:var(--fg-dim);display:flex;align-items:center;gap:6px}
+.exportmodal .ex-status.err{color:var(--red)}
+.exportmodal .hm-close.secondary{border-color:var(--line);color:var(--fg-dim)}
+.exportmodal .hm-close:disabled{opacity:.5;cursor:wait}
+@media (max-width:760px){.exportmodal .ex-grid{grid-template-columns:1fr}}
 .logsort label{font-size:11px;color:var(--amber);letter-spacing:.6px;text-transform:uppercase}
 .logsort select{appearance:none;background:var(--ink);color:var(--fg);border:1px solid var(--line);
   font-family:var(--mono);font-size:13px;padding:5px 26px 5px 10px;cursor:pointer;
@@ -2533,6 +2549,40 @@ footer .flink:hover{text-decoration:underline}
 <body>
 __PREBOOT_HTML__
 __UI_HUBBAR_HTML__
+<div class="hubmodal exportmodal" id="exportdlg" hidden role="dialog" aria-modal="true" aria-labelledby="exporttitle">
+  <form class="hm-box" id="exportform" tabindex="-1">
+    <h3 id="exporttitle">Export the interaction log</h3>
+    <p>Every message between the user and the agent, in the order it happened, with when it was
+    sent. Choose what goes in the file.</p>
+    <fieldset><legend>which turns</legend>
+      <label><input type="radio" name="scope" value="filtered" checked> what the page shows now <small>(filters, dates and search)</small></label>
+      <label><input type="radio" name="scope" value="all"> the whole branch</label>
+    </fieldset>
+    <fieldset><legend>include</legend><div class="ex-grid">
+      <label><input type="checkbox" name="include" value="user" checked> user messages</label>
+      <label><input type="checkbox" name="include" value="agent" checked> agent replies</label>
+      <label><input type="checkbox" name="include" value="notes" checked> background events &amp; notes</label>
+      <label><input type="checkbox" name="include" value="pending" checked> turns not committed yet</label>
+      <label><input type="checkbox" name="include" value="commit" checked> commit id &amp; subject</label>
+      <label><input type="checkbox" name="include" value="engine" checked> backend &amp; model</label>
+      <label><input type="checkbox" name="include" value="session"> session id</label>
+      <label><input type="checkbox" name="include" value="tokens"> token counts</label>
+    </div></fieldset>
+    <fieldset><legend>format &amp; time</legend><div class="ex-grid">
+      <label><input type="radio" name="format" value="markdown" checked> Markdown <small>(.md)</small></label>
+      <label><input type="radio" name="format" value="text"> plain text <small>(.txt)</small></label>
+      <label><input type="radio" name="format" value="json"> JSON <small>(.json)</small></label>
+      <label><input type="radio" name="format" value="csv"> CSV <small>(one row per message)</small></label>
+      <label><input type="radio" name="zone" value="local" checked> my local time</label>
+      <label><input type="radio" name="zone" value="utc"> UTC</label>
+    </div></fieldset>
+    <div class="ex-actions">
+      <span class="ex-status" id="exportstatus" aria-live="polite"></span>
+      <button type="button" class="hm-close secondary" id="exportcancel">cancel</button>
+      <button type="submit" class="hm-close" id="exportgo">download</button>
+    </div>
+  </form>
+</div>
 <div class="topbanners">
 <div id="neterror" class="neterror" hidden>⚠ Can't reach the aGiTrack dashboard server — it may have been stopped (Ctrl-C in the terminal). Showing the last loaded data; retrying…</div>
 __UI_RELOAD_NOTICE_HTML__
@@ -2663,6 +2713,7 @@ __UPDATE_BANNER__
       <button class="logtab" data-tab="commits">commits</button>
       <button class="logtab" data-tab="files" id="tab-files-btn">files</button>
     </div>
+    <button class="allans exportbtn" id="exportlog" type="button" aria-haspopup="dialog" title="Download every message between the user and the agent, with when it was sent">export log&hellip;</button>
     <button class="allans" id="allanswers" type="button" hidden>show all answers</button>
     <div class="logsort"><label for="f-sort">sort</label><select id="f-sort" title="Sort the filtered commits">
       <option value="date">newest first</option>
@@ -4628,9 +4679,104 @@ function hoverScrollSelect(sel){
   });
   for(const ev of ["mouseleave", "mousedown", "focus", "change", "keydown"]) sel.addEventListener(ev, stop);
 }
+// ---- export the interaction log -------------------------------------------------------
+// The choices are remembered in this browser, so the next export starts from the last one.
+const EXPORT_KEY = "agitrack:export-log";
+function exportChoices(){
+  const f = $("exportform");
+  return {
+    scope: f.querySelector("input[name=scope]:checked").value,
+    format: f.querySelector("input[name=format]:checked").value,
+    zone: f.querySelector("input[name=zone]:checked").value,
+    include: [...f.querySelectorAll("input[name=include]:checked")].map(el => el.value),
+  };
+}
+function restoreExportChoices(){
+  let saved = null;
+  try{ saved = JSON.parse(localStorage.getItem(EXPORT_KEY) || "null"); }catch(e){}
+  if(!saved) return;
+  const f = $("exportform");
+  for(const name of ["scope", "format", "zone"]){
+    const el = f.querySelector(`input[name=${name}][value="${saved[name]}"]`);
+    if(el) el.checked = true;
+  }
+  if(Array.isArray(saved.include))
+    f.querySelectorAll("input[name=include]").forEach(el => { el.checked = saved.include.includes(el.value); });
+}
+function syncExportButton(){
+  const c = exportChoices();
+  const nothing = !c.include.some(v => v === "user" || v === "agent" || v === "notes");
+  $("exportgo").disabled = nothing;
+  const st = $("exportstatus");
+  st.classList.remove("err");
+  st.textContent = nothing ? "pick at least one kind of message" : "";
+}
+function openExport(){
+  restoreExportChoices();
+  syncExportButton();
+  $("exportdlg").hidden = false;
+  $("exportform").focus();
+}
+function closeExport(){
+  $("exportdlg").hidden = true;
+  $("exportlog").focus();
+}
+function exportQuery(c){
+  const extra = {format: c.format, include: c.include.join(","), scope: c.scope};
+  if(c.zone === "utc") extra.tz = "UTC";
+  else {
+    try{ extra.tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; }catch(e){}
+    extra.tzoff = String(-new Date().getTimezoneOffset());
+  }
+  if(c.scope !== "all" && state.q){ extra.q = state.q; extra.qin = state.qin || "subject"; }
+  // qs() carries the branch and the filter bar; with "the whole branch" only the branch counts.
+  if(c.scope === "all"){
+    const p = new URLSearchParams();
+    if(state.branch && state.branch !== DEFAULT_BRANCH) p.set("branch", state.branch);
+    for(const k in extra) p.set(k, extra[k]);
+    return p.toString();
+  }
+  return qs(extra);
+}
+async function runExport(e){
+  e.preventDefault();
+  const c = exportChoices();
+  try{ localStorage.setItem(EXPORT_KEY, JSON.stringify(c)); }catch(err){}
+  const go = $("exportgo"), st = $("exportstatus");
+  go.disabled = true; st.classList.remove("err"); st.innerHTML = '<span class="spin"></span> preparing&hellip;';
+  try{
+    const r = await fetch("export-log?" + exportQuery(c));
+    if(!r.ok) throw new Error("the dashboard answered " + r.status);
+    const blob = await r.blob();
+    const m = /filename="([^"]+)"/.exec(r.headers.get("Content-Disposition") || "");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = m ? m[1] : "agitrack-log." + ({markdown:"md", text:"txt", json:"json", csv:"csv"}[c.format] || "txt");
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    st.textContent = "";
+    closeExport();
+  }catch(err){
+    st.classList.add("err");
+    st.textContent = "could not export: " + (err && err.message || err);
+  }finally{
+    go.disabled = false;
+  }
+}
+function wireExport(){
+  const dlg = $("exportdlg");
+  $("exportlog").onclick = openExport;
+  $("exportcancel").onclick = closeExport;
+  $("exportform").onsubmit = runExport;
+  $("exportform").onchange = syncExportButton;
+  // Escape on the dialog itself, a click on the backdrop: both close it.
+  dlg.addEventListener("keydown", e => { if(e.key === "Escape"){ e.preventDefault(); closeExport(); } });
+  dlg.addEventListener("mousedown", e => { if(e.target === dlg) closeExport(); });
+}
 function wireControls(){
   document.querySelectorAll(".controls .field select").forEach(hoverScrollSelect);
   $("allanswers").onclick = toggleAllAnswers;
+  wireExport();
   // Switching branch re-scopes everything; the old branch's committer/backend/
   // model picks may not exist on the new one, so clear them for a clean view.
   $("f-branch").onchange = e => { state.branch = e.target.value; state.author=state.backend=state.model=""; applyFilters(); };

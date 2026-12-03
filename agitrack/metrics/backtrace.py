@@ -1291,6 +1291,11 @@ class BacktraceScope:
                     at_commit=_int(query, "at", -1) if _int(query, "at", -1) >= 0 else None,
                 )
             )
+        if path == "/export-log":
+            # The reconstruction's interactions as a download, like the live view's.
+            from agitrack.metrics.interaction_log import export_response
+
+            return export_response(view.dashboard, query, repo_name=Path(str(view.dashboard.repo)).name)
         if path == "/diff":
             sha = _str(query, "sha")
             # The message rides along for the storyline, which shows it before the file changes
