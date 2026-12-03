@@ -2136,8 +2136,19 @@ h2.section::before{content:"# ";color:var(--amber)}
 .allans{font:inherit;font-size:12.5px;color:var(--ops);background:none;border:0;border-bottom:1px solid rgba(103,184,214,.35);
   padding:0 1px;cursor:pointer;margin-left:auto;white-space:nowrap}
 .allans:hover{color:var(--ink);background:var(--ops)}
-/* "export log..." takes the auto margin, so "show all answers" sits right beside it. */
-.exportbtn ~ .allans{margin-left:14px}
+/* The log's header, top to bottom: the tabs, then the commit search with the sort on the
+   right, then the log-wide actions (export, show all answers) on the right, just above the
+   entries they act on. */
+.logactions{display:flex;align-items:center;justify-content:flex-end;gap:18px;margin:0 0 12px}
+.logactions .allans{margin-left:0}
+#head-commits{justify-content:space-between;gap:10px 14px;flex-wrap:wrap}
+/* On a phone the search box takes the whole line and its "in" selector wraps under it, instead
+   of the selector running off the right edge. */
+@media (max-width:640px){
+  .logsearch{flex-wrap:wrap;flex:1 1 100%}
+  .logsearch .searchbox{flex:1 1 100%}
+  .logsearch .filesearch{min-width:0;width:100%}
+}
 /* The export dialog: what to put in the downloaded log (shares the hub dialog's frame). */
 .exportmodal .hm-box{max-width:560px}
 .exportmodal fieldset{border:1px solid var(--line);margin:0 0 12px;padding:8px 12px 10px}
@@ -2458,8 +2469,8 @@ p.mdp.reflow br{display:none}
 /* Hover on the unselected tab: a tint, so it never impersonates the filled selected state. */
 .logtab:not(.active):hover{background:rgba(255,180,84,.22)}
 .panehead{display:flex;justify-content:flex-end;align-items:center;margin:0}
-/* Tabs and the pane's control (sort / file filter) sit on ONE line, with room above them so
-   they read as the start of the log rather than part of the story card above. */
+/* The tabs open the log's header, with room above them so they read as the start of the log
+   rather than part of the story card above. */
 .panebar{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;
   margin:22px 0 12px}
 /* An author `display` beats the `hidden` attribute, so every hidden flex/grid box on this
@@ -2713,14 +2724,6 @@ __UPDATE_BANNER__
       <button class="logtab" data-tab="commits">commits</button>
       <button class="logtab" data-tab="files" id="tab-files-btn">files</button>
     </div>
-    <button class="allans exportbtn" id="exportlog" type="button" aria-haspopup="dialog" title="Download every message between the user and the agent, with when it was sent">export log&hellip;</button>
-    <button class="allans" id="allanswers" type="button" hidden>show all answers</button>
-    <div class="logsort"><label for="f-sort">sort</label><select id="f-sort" title="Sort the filtered commits">
-      <option value="date">newest first</option>
-      <option value="oldest">oldest first</option>
-      <option value="lines">most lines changed</option>
-      <option value="tokens">most output tokens</option>
-    </select></div>
   </div>
   <div class="panehead logpart" id="head-commits"><div class="logsort logsearch"><span class="searchbox"><input id="f-text" class="filesearch" type="search" placeholder="search…" autocomplete="off" title="Show only the commits whose subject (or whole message) contains every word typed here"><button type="button" id="f-text-clear" class="sclear" title="clear the search" aria-label="clear the search" hidden>×</button></span><label for="f-textin">in</label><select id="f-textin" title="Search the subject only, or the whole message, including what was asked in its trace">
       <option value="subject">subject</option>
@@ -2728,8 +2731,17 @@ __UPDATE_BANNER__
       <option value="agent">agent messages</option>
       <option value="trace">interaction trace</option>
       <option value="all">full message</option>
+    </select></div><div class="logsort"><label for="f-sort">sort</label><select id="f-sort" title="Sort the filtered commits">
+      <option value="date">newest first</option>
+      <option value="oldest">oldest first</option>
+      <option value="lines">most lines changed</option>
+      <option value="tokens">most output tokens</option>
     </select></div></div>
   <div class="panehead logpart" id="head-files" hidden><input id="file-search" class="filesearch" type="search" placeholder="filter files…" autocomplete="off"></div>
+  <div class="logactions logpart">
+    <button class="allans" id="exportlog" type="button" aria-haspopup="dialog" title="Download every message between the user and the agent, with when it was sent">export log&hellip;</button>
+    <button class="allans" id="allanswers" type="button" hidden>show all answers</button>
+  </div>
 
   <div class="logpane logpart" id="pane-commits">
     <div class="logintro" id="logintro" hidden>Each entry below is one <b>reconstructed agent turn</b> from your
@@ -4516,10 +4528,8 @@ function showLogTab(tab){
   if(pc) pc.hidden = !commitish;
   if(pf) pf.hidden = tab !== "files";
   syncAllAnswers();
-  // The tabs and the pane's own control (sort / file filter) share one row, so the control
-  // has to follow the tab.
-  // The file filter does nothing in the commit view, so it is only there for the files tab,
-  // on its own line under the tabs (the sort control keeps the right-hand end of that row).
+  // The row under the tabs follows the tab: the commit search and sort for the timeline and
+  // commits, the file filter for the files tab (neither does anything in the other view).
   const hf = $("head-files");
   if(hf) hf.hidden = tab !== "files";
   const hc = $("head-commits");   // the commit search searches commits, so it follows that tab
