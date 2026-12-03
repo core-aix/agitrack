@@ -3647,13 +3647,30 @@ def test_the_timeline_has_one_button_to_show_every_answer_on_the_page(tmp_path):
     from agitrack.metrics.web import shell_html
 
     html = shell_html(_seeded(tmp_path))
-    bar = html.split('<div class="panebar logpart">', 1)[1].split('<div class="logsort">', 1)[0]
+    bar = html.split('<div class="panebar logpart">', 1)[1].split('id="head-commits"', 1)[0]
     assert '<button class="allans" id="allanswers" type="button" hidden>show all answers</button>' in bar
     assert '$("allanswers").onclick = toggleAllAnswers;' in html
     # "hide all answers" while ANY answer is open (closing them all), "show all answers" only when
     # none is.
     assert 'all.textContent = anyOpen ? "hide all answers" : "show all answers";' in html
     assert 'all.hidden = LOGTAB !== "timeline"' in html
+
+
+def test_the_log_header_puts_the_actions_with_the_tabs_above_search_and_sort(tmp_path):
+    # Two rows: the tabs with the log-wide actions (export, show all answers) at the right end of
+    # their row, then the commit search with the sort beside it. The sort used to share the tabs'
+    # row with the actions while the search sat alone below it.
+    from agitrack.metrics.web import shell_html
+
+    html = shell_html(_seeded(tmp_path))
+    header = html.split('<div class="panebar logpart">', 1)[1].split('id="pane-commits"', 1)[0]
+    tabs_row = header.split('<div class="panehead', 1)[0]
+    search_row = header.split('id="head-commits">', 1)[1].split('<div class="panehead', 1)[0]
+    assert 'data-tab="timeline"' in tabs_row
+    for action in ('id="exportlog"', 'id="allanswers"'):
+        assert action in tabs_row and action not in search_row
+    for control in ('id="f-text"', 'id="f-sort"'):
+        assert control in search_row and control not in tabs_row
 
 
 def _two_people_merged(repo_dir) -> dict[str, str]:
