@@ -17,6 +17,7 @@ on:
 
 permissions:
   contents: read
+  actions: read # to see the uploaded artifact listed before deploying (see below)
   pages: write
   id-token: write
 
@@ -94,6 +95,28 @@ jobs:
         with:
           name: github-pages-${{ github.run_attempt }}
           path: ${{ runner.temp }}/site
+      # Wait until the artifact just uploaded is LISTED before deploying. `deploy-pages` looks it
+      # up once, through the run's artifact list, and fails the deploy when it is not there yet
+      # ("Found 0 artifact(s)" / "No artifacts named github-pages-1 were found") - with no retry.
+      # The upload has finalized by then (it logs the artifact id), but the listing catches up a
+      # moment later: since 2026-11-26 the deploy asked 0.3-0.5 s after the upload and missed it
+      # on three of five pushes to main, while successful runs had exactly the same gap. Polling
+      # the same listing the action reads removes the race whatever GitHub's lag is that day.
+      - name: Wait for the artifact to be listed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NAME: github-pages-${{ github.run_attempt }}
+        run: |
+          for attempt in $(seq 1 30); do
+            count=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?name=${NAME}" \
+              --jq '.total_count' 2>/dev/null || echo 0)
+            if [ "${count:-0}" -ge 1 ]; then
+              echo "Artifact ${NAME} is listed (after ${attempt} check(s))."
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::warning::Artifact ${NAME} was still not listed after 60 s; trying the deploy anyway."
       - id: deployment
         uses: actions/deploy-pages@v5
         with:
