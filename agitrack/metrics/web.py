@@ -2136,10 +2136,9 @@ h2.section::before{content:"# ";color:var(--amber)}
 .allans{font:inherit;font-size:12.5px;color:var(--ops);background:none;border:0;border-bottom:1px solid rgba(103,184,214,.35);
   padding:0 1px;cursor:pointer;margin-left:auto;white-space:nowrap}
 .allans:hover{color:var(--ink);background:var(--ops)}
-/* The log's header, top to bottom: the tabs, then the commit search with the sort on the
-   right, then the log-wide actions (export, show all answers) on the right, just above the
-   entries they act on. */
-.logactions{display:flex;align-items:center;justify-content:flex-end;gap:18px;margin:0 0 12px}
+/* The log's header: the tabs with the log-wide actions (export, show all answers) at the right
+   end of their row, then the commit search with the sort on the right. */
+.logactions{display:flex;align-items:center;gap:18px;margin-left:auto}
 .logactions .allans{margin-left:0}
 #head-commits{justify-content:space-between;gap:10px 14px;flex-wrap:wrap}
 /* On a phone the search box takes the whole line and its "in" selector wraps under it, instead
@@ -2469,8 +2468,8 @@ p.mdp.reflow br{display:none}
 /* Hover on the unselected tab: a tint, so it never impersonates the filled selected state. */
 .logtab:not(.active):hover{background:rgba(255,180,84,.22)}
 .panehead{display:flex;justify-content:flex-end;align-items:center;margin:0}
-/* The tabs open the log's header, with room above them so they read as the start of the log
-   rather than part of the story card above. */
+/* The tabs and the log-wide actions sit on ONE line, with room above them so they read as the
+   start of the log rather than part of the story card above. */
 .panebar{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;
   margin:22px 0 12px}
 /* An author `display` beats the `hidden` attribute, so every hidden flex/grid box on this
@@ -2724,6 +2723,10 @@ __UPDATE_BANNER__
       <button class="logtab" data-tab="commits">commits</button>
       <button class="logtab" data-tab="files" id="tab-files-btn">files</button>
     </div>
+    <div class="logactions">
+      <button class="allans" id="exportlog" type="button" aria-haspopup="dialog" title="Download every message between the user and the agent, with when it was sent">export log&hellip;</button>
+      <button class="allans" id="allanswers" type="button" hidden>show all answers</button>
+    </div>
   </div>
   <div class="panehead logpart" id="head-commits"><div class="logsort logsearch"><span class="searchbox"><input id="f-text" class="filesearch" type="search" placeholder="search…" autocomplete="off" title="Show only the commits whose subject (or whole message) contains every word typed here"><button type="button" id="f-text-clear" class="sclear" title="clear the search" aria-label="clear the search" hidden>×</button></span><label for="f-textin">in</label><select id="f-textin" title="Search the subject only, or the whole message, including what was asked in its trace">
       <option value="subject">subject</option>
@@ -2738,10 +2741,6 @@ __UPDATE_BANNER__
       <option value="tokens">most output tokens</option>
     </select></div></div>
   <div class="panehead logpart" id="head-files" hidden><input id="file-search" class="filesearch" type="search" placeholder="filter files…" autocomplete="off"></div>
-  <div class="logactions logpart">
-    <button class="allans" id="exportlog" type="button" aria-haspopup="dialog" title="Download every message between the user and the agent, with when it was sent">export log&hellip;</button>
-    <button class="allans" id="allanswers" type="button" hidden>show all answers</button>
-  </div>
 
   <div class="logpane logpart" id="pane-commits">
     <div class="logintro" id="logintro" hidden>Each entry below is one <b>reconstructed agent turn</b> from your
