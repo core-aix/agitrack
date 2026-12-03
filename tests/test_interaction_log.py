@@ -132,7 +132,9 @@ def test_the_export_follows_the_page_filters_unless_the_whole_branch_is_asked_fo
 
 def test_csv_and_text_carry_one_message_per_row_in_the_readers_time_zone(tmp_path):
     repo = _seeded(tmp_path)
-    rows = list(csv.reader(io.StringIO(_export(repo, format="csv", tz="Europe/London").body.decode())))
+    # The page always sends the zone's offset beside its name: Windows Python has no tz database,
+    # so there the name cannot be resolved and the offset is what places the times.
+    rows = list(csv.reader(io.StringIO(_export(repo, format="csv", tz="Europe/London", tzoff="60").body.decode())))
     assert rows[0][:4] == ["time", "approximate_time", "role", "text"]
     assert rows[1][:4] == ["2026-10-22T17:14:34+01:00", "no", "user", "Add a greeting"]
     assert len(rows) == 6
