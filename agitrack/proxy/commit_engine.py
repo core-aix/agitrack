@@ -238,7 +238,7 @@ def continues_partial_capture(state, turns, session_id: str | None) -> bool:
     new reply, tool step or sub-agent costs some). A turn polled again before it did anything new
     owes nothing, and recording it then wrote the same turn into history a second time, as an
     empty block beside the first (seen live, after a capture made mid-turn)."""
-    record = state.partial_turn_usage() if state is not None else None
+    record = _capture_for(state, session_id)
     if not record or not record.get("user_id"):
         return False
     if session_id and record.get("session_id") and record.get("session_id") != session_id:
@@ -257,11 +257,18 @@ def continues_partial_capture(state, turns, session_id: str | None) -> bool:
     return False
 
 
+def _capture_for(state, session_id: str | None) -> dict | None:
+    """The mid-turn capture recorded for *session_id* (any conversation's when it is unknown)."""
+    if state is None:
+        return None
+    return state.partial_turn_usage(session_id) if session_id else state.partial_turn_usage()
+
+
 def says_something_new(state, turns, session_id: str | None) -> bool:
     """Whether *turns* hold anything a commit has not already recorded: a turn other than the one
     a previous commit captured mid-flight, or that turn having moved on since. A commit right after
     another, with nothing said in between, must not write the same turn again as an empty block."""
-    record = (state.partial_turn_usage() if state is not None else None) or {}
+    record = _capture_for(state, session_id) or {}
     captured = record.get("user_id")
     if captured and session_id and record.get("session_id") and record.get("session_id") != session_id:
         captured = None
@@ -807,7 +814,7 @@ class CommitEngine:
     def _captured_part_of(self, turn: SessionTurn) -> dict | None:
         """The record a previous commit left of *turn* when it captured the turn mid-flight, or
         None. Read BEFORE the turn's usage is added, which clears it."""
-        record = self.state.partial_turn_usage()
+        record = self.state.partial_turn_usage(self.state.backend_session_id)
         if not record or record.get("user_id") != turn.user_message_id:
             return None
         session = record.get("session_id")
@@ -1453,7 +1460,7 @@ class CommitEngine:
         from agitrack.backends.base import TokenUsage
 
         usage = turn.tokens
-        recorded = self.state.partial_turn_usage()
+        recorded = self.state.partial_turn_usage(self.state.backend_session_id)
         is_partial_continuation = (
             recorded
             and recorded.get("user_id") == turn.user_message_id
@@ -1479,7 +1486,7 @@ class CommitEngine:
             )
             delta.context = usage.context
             usage = delta
-            self.state.clear_partial_turn_usage()
+            self.state.clear_partial_turn_usage(self.state.backend_session_id)
         self.state.add_token_usage(usage)
 
     def record_user_prompt(self, prompt_text: str) -> None:

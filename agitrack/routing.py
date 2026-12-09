@@ -28,6 +28,7 @@ import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -178,6 +179,23 @@ class Router:
 
         return keep
 
+    def companion_filter(self, cwd: str | None, *, floor: float | None) -> Callable[[SessionTurn], bool]:
+        """Which turns of ANOTHER conversation started in this repository (one the tracker is not
+        following: a second agent running beside the first) it records: the same turns as the
+        followed conversation's (:meth:`home_filter`). ``floor``, given only for a conversation
+        that has recorded nothing yet, keeps turns prompted before this tracking began out."""
+        home = self.home_filter(cwd)
+
+        def keep(turn: SessionTurn) -> bool:
+            started = getattr(turn, "started_at", None)
+            if floor is not None and started:
+                started = started / 1000 if started > 1e11 else started
+                if started < floor:
+                    return False
+            return home(turn)
+
+        return keep
+
 
 # ---------------------------------------------------------------------------
 # Finding conversations started elsewhere that may have edited this repository
@@ -191,6 +209,7 @@ class Candidate:
     cwd: str
     path: Path | None  # the transcript file, for backends that keep one
     updated: float = 0.0  # when the conversation last changed
+    here: bool = False  # started in this repository's own folder (a companion, not a visitor)
 
 
 _MENTION_OFFSETS: dict[str, int] = {}
@@ -236,45 +255,62 @@ def _related(cwd: str, root: str) -> bool:
     return paths.under(root, real) or paths.under(real, root)
 
 
-def candidates(root: str, *, since: float, exclude_cwd: str | None = None, full: bool = False) -> list[Candidate]:
+def candidates(
+    root: str, *, since: float, exclude_cwd: str | None = None, full: bool = False, here: bool = False
+) -> list[Candidate]:
     """Conversations started outside this repository, active since ``since``, that may have
     edited it. Cheap filters only; whether a turn really did is decided by :class:`Router`.
     ``full``: look at every conversation now rather than trusting what was quiet a moment ago
-    (a commit is being made, so nothing may be missed)."""
+    (a commit is being made, so nothing may be missed). ``here``: also the conversations started
+    in this repository's OWN folder (marked ``here``), which come from the same store listings,
+    so asking for them costs nothing more."""
     root = _real(root)
     found: list[Candidate] = []
+
+    def take(backend: str, ref, cwd: str, path: Path | None, *, mentioned: Callable[[], bool]) -> None:
+        if _real(cwd) == root:
+            if here:
+                found.append(Candidate(backend, ref.id, cwd, path, ref.updated, here=True))
+        elif _related(cwd, root) or mentioned():
+            found.append(Candidate(backend, ref.id, cwd, path, ref.updated))
+
     try:
         from agitrack.transcripts import claude
 
         for ref, cwd, path in claude.recent_sessions(since, full=full):
-            if _real(cwd) != root and (_related(cwd, root) or _mentions(path, root)):
-                found.append(Candidate("claude", ref.id, cwd, path, ref.updated))
+            take("claude", ref, cwd, path, mentioned=partial(_mentions, path, root))
     except Exception:
         pass
     try:
         from agitrack.transcripts import codex
 
         for ref, cwd, path in codex.recent_sessions(since):
-            if _real(cwd) != root and (_related(cwd, root) or _mentions(path, root)):
-                found.append(Candidate("codex", ref.id, cwd, path, ref.updated))
+            take("codex", ref, cwd, path, mentioned=partial(_mentions, path, root))
     except Exception:
         pass
     try:
         from agitrack.transcripts import opencode
 
+        machine_driven: set[str] | None = None
         for ref, directory in opencode.recent_sessions(since):
+            if here and _real(directory) == root:
+                # Its own conversations are recorded whole, so one aGiTrack ran itself (a
+                # summary, a lesson) must not pass for a person's; `latest_session_id` leaves
+                # them out the same way.
+                if machine_driven is None:
+                    machine_driven = opencode.programmatic_session_ids()
+                if ref.id in machine_driven:
+                    continue
             # OpenCode keeps no file to scan for a mention, so every recently active
             # conversation elsewhere is a candidate and its edits decide.
-            if _real(directory) != root:
-                found.append(Candidate("opencode", ref.id, directory, None, ref.updated))
+            take("opencode", ref, directory, None, mentioned=lambda: True)
     except Exception:
         pass
     try:
         from agitrack.transcripts import agy
 
         for ref, cwd, path in agy.recent_sessions(since):
-            if _real(cwd) != root and (_related(cwd, root) or _mentions(path, root)):
-                found.append(Candidate("agy", ref.id, cwd, path, ref.updated))
+            take("agy", ref, cwd, path, mentioned=partial(_mentions, path, root))
     except Exception:
         pass
     return found
@@ -327,6 +363,19 @@ def routing_floor(state) -> float:
     return now
 
 
+def _companion_floor(state) -> float:
+    """When this repository began recording the conversations running BESIDE the one it follows.
+    A conversation that has recorded nothing is only claimed from here on: its earlier turns ran
+    while nothing recorded companions, and are history rather than something to attribute now."""
+    value = state.data.get("companions_since")
+    if isinstance(value, (int, float)) and value > 0:
+        return float(value)
+    now = time.time()
+    state.data["companions_since"] = now
+    state.save()
+    return now
+
+
 def record_elsewhere(
     repo,
     state,
@@ -336,6 +385,7 @@ def record_elsewhere(
     require_complete: bool = True,
     at_commit: bool = False,
     note_running_fn: Callable[[bool], None] | None = None,
+    home: tuple[str, str | None] | None = None,
 ) -> bool:
     """Record, in ``repo``, the turns of conversations started in ANOTHER folder that edited
     it. Each conversation is read with its edits recovered and run through the ordinary commit
@@ -345,17 +395,32 @@ def record_elsewhere(
 
     ``note_running_fn`` is told whether one of those conversations is IN THE MIDDLE of a turn
     that has already edited this repository: its edits are in the tree, and an auto-fold
-    commits the whole tree, so it waits for that turn to end as it does for the local one."""
+    commits the whole tree, so it waits for that turn to end as it does for the local one.
+
+    ``home`` is the conversation the caller already records itself, ``(backend, session id)``.
+    Given it, every OTHER conversation started in this repository's own folder is recorded here
+    too, on any backend: a person running two agents in one repository at once (Codex in one
+    terminal, Gemini in another) used to have only the one the tracker followed recorded, and
+    the other's edits went into commits with no trace of the conversation that made them. Each
+    is recorded whole (:meth:`Router.companion_filter`) under its own watermark, so when the
+    tracker later follows it instead, nothing is counted twice. A conversation that has written
+    nothing since it was last read is not read again, so a quiet one costs only its line in the
+    store listing this pass already reads."""
     from agitrack.backends.proxy_agents import make_proxy_agent
     from agitrack.proxy.commit_engine import CommitEngine
     from agitrack.proxy.session import Session
 
     root = str(repo.repo)
     floor = routing_floor(state)
+    if home is not None:
+        _companion_floor(state)  # fixed the first time companions are looked for, not when one shows up
     router = Router(root)
     recorded = False
     running_here = False
-    for candidate in candidates(root, since=max(floor, time.time() - RECENT_SECONDS), full=at_commit):
+    since = max(floor, time.time() - RECENT_SECONDS)
+    for candidate in candidates(root, since=since, full=at_commit, here=home is not None):
+        if candidate.here and home is not None and (candidate.backend, candidate.session_id) == home:
+            continue  # the caller's own conversation, recorded by the caller
         # A conversation unchanged since this repository last went through it has nothing new
         # to offer, and reading it again can cost a CLI call (OpenCode exports by subprocess).
         seen_key = (root, candidate.backend, candidate.session_id)
@@ -375,8 +440,16 @@ def record_elsewhere(
             # OpenCode conversation in the window on every pass, by subprocess, in every tracker.
             _PROCESSED[seen_key] = (candidate.updated, False)
             continue
+        if candidate.here:
+            # A conversation that has recorded nothing yet starts at the floor, so one that ran
+            # before this tracking began is not claimed whole; one with a watermark owes
+            # everything after it, as it would if the tracker were following it.
+            fresh = state.backend_message_id_for(candidate.session_id) is None
+            turn_filter = router.companion_filter(candidate.cwd, floor=_companion_floor(state) if fresh else None)
+        else:
+            turn_filter = router.foreign_filter(candidate.cwd, floor=floor)
         last = exported.turns[-1]
-        running_this = not _finished(last) and router.foreign_filter(candidate.cwd, floor=floor)(last)
+        running_this = not _finished(last) and turn_filter(last)
         running_here = running_here or running_this
         # Session sets its per-session fields dynamically, so it is used untyped here (as the
         # background runner's _bare_session does).
@@ -410,7 +483,7 @@ def record_elsewhere(
                 mirror_fn=lambda _sid: None,
                 commit_fn=commit_fn,
                 at_commit=at_commit,
-                turn_filter=router.foreign_filter(candidate.cwd, floor=floor),
+                turn_filter=turn_filter,
             )
         except Exception as error:
             debug_fn(f"recording a conversation from {candidate.cwd} failed: {error!r}")
@@ -419,7 +492,8 @@ def record_elsewhere(
             state.data.update(saved)
             state.save()
         if committed:
-            debug_fn(f"recorded turns from a {candidate.backend} conversation started in {candidate.cwd}")
+            where = "this repository" if candidate.here else candidate.cwd
+            debug_fn(f"recorded turns from a {candidate.backend} conversation started in {where}")
             recorded = True
         if not getattr(exported, "live_subagent_ids", None):
             # A running turn is placed when it ends, and that end is itself a change, so the

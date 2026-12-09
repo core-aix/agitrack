@@ -316,7 +316,7 @@ def test_a_turn_from_elsewhere_still_running_in_this_repository_is_reported(layo
 
     def run(turn: SessionTurn) -> bool:
         candidate = routing.Candidate("claude", "s-elsewhere", str(parent), None, time.time())
-        monkeypatch.setattr(routing, "candidates", lambda root, since, full=False: [candidate])
+        monkeypatch.setattr(routing, "candidates", lambda root, since, full=False, here=False: [candidate])
         monkeypatch.setattr(routing, "export_candidate", lambda c: ExportedSession("s-elsewhere", "m", None, [turn]))
         routing.record_elsewhere(
             repo, state, commit_fn=lambda **_k: None, debug_fn=lambda _m: None, note_running_fn=seen.append
@@ -361,7 +361,7 @@ def test_an_unchanged_conversation_is_read_once_whatever_its_history_holds(layou
         return ExportedSession(candidate.session_id, "m", None, conversations[candidate.session_id])
 
     found = [routing.Candidate("opencode", sid, str(parent), None, updated) for sid in conversations]
-    monkeypatch.setattr(routing, "candidates", lambda root, since, full=False: found)
+    monkeypatch.setattr(routing, "candidates", lambda root, since, full=False, here=False: found)
     monkeypatch.setattr(routing, "export_candidate", export)
     routing._PROCESSED.clear()
     seen: list[bool] = []
@@ -371,3 +371,115 @@ def test_an_unchanged_conversation_is_read_once_whatever_its_history_holds(layou
         )
     assert sorted(reads) == sorted(conversations)  # each read exactly once
     assert seen == [True, True, True]  # the running turn is still reported while unchanged
+
+
+# ---------------------------------------------------------------------------
+# Several agents running in this repository at once
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.routing
+def test_two_conversations_running_in_one_repository_are_both_recorded(layout, tmp_path, monkeypatch):
+    """The reported case: two agents ran in one repository at the same time, and the tracker,
+    which follows the most recently active one, recorded only that one. The other's turns (and
+    its edits) reached no record. Every conversation started here is recorded, each once."""
+    import os
+
+    parent, _inner, _sibling, _scratch = layout
+    config = tmp_path / "claude-config"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config))
+    claude._EXPORTS.clear()
+    claude._HEAD_CACHE.clear()
+    quieter = _write_claude_session(
+        config, parent, "44444444-4444-4444-4444-444444444444", [("write the parser", parent / "parser.py")]
+    )
+    _write_claude_session(
+        config, parent, "55555555-5555-5555-5555-555555555555", [("write the docs", parent / "docs.md")]
+    )
+    os.utime(quieter, (time.time() - 10, time.time() - 10))  # the other one is the newest
+    tracker = _tracker(parent, tmp_path)
+    tracker.state.data["companions_since"] = time.time() - 3600  # began before these turns
+    assert tracker._process_once()
+    assert tracker._home_conversation == ("claude", "55555555-5555-5555-5555-555555555555")
+    tracker._elsewhere_checked_at = 0.0
+    tracker._process_once()  # a second pass records neither again
+    pending = _pending(tracker)
+    assert pending.count("## User\n\nwrite the docs") == 1
+    assert pending.count("## User\n\nwrite the parser") == 1
+
+
+def test_another_conversation_here_is_recorded_on_its_own_watermark_and_read_only_when_it_changes(layout, monkeypatch):
+    """The conversation the caller follows is skipped without being read; another one started
+    here is recorded whole, and once recorded a quiet one is never exported again."""
+    from agitrack.transcripts.types import ExportedSession
+
+    parent, *_ = layout
+    repo, state = GitRepo(parent), AgitrackState(parent, default_backend="claude")
+    state.data["companions_since"] = time.time() - 3600
+    routing.routing_floor(state)
+    updated = time.time()
+    found = [
+        routing.Candidate("claude", "s-followed", str(parent), None, updated, here=True),
+        routing.Candidate("agy", "s-beside", str(parent), None, updated, here=True),
+    ]
+    reads: list[str] = []
+    recorded: list[list[str]] = []
+
+    def export(candidate):
+        reads.append(candidate.session_id)
+        turns = [_turn("talk it through"), _turn("edit it", parent / "a.py")]
+        return ExportedSession(candidate.session_id, "m", None, turns)
+
+    def commit(**kwargs):
+        recorded.append([turn.user_prompt for turn in kwargs["turns"]])
+        return True
+
+    monkeypatch.setattr(routing, "candidates", lambda root, since, full=False, here=False: found if here else [])
+    monkeypatch.setattr(routing, "export_candidate", export)
+    routing._PROCESSED.clear()
+    for _ in range(3):
+        routing.record_elsewhere(repo, state, commit_fn=commit, debug_fn=lambda _m: None, home=("claude", "s-followed"))
+    assert reads == ["s-beside"]  # the followed one is never read here; the quiet one read once
+    assert recorded == [["talk it through", "edit it"]]  # talk included, as for the followed one
+    assert state.backend_message_id_for("s-beside")  # its own watermark
+
+
+def test_a_conversation_here_that_predates_recording_them_is_not_claimed_whole(layout, monkeypatch):
+    """A conversation that has recorded nothing is taken from when recording the conversations
+    beside the followed one began: its earlier turns are history, not something to attribute
+    to the next commit. Its later turns are recorded."""
+    from agitrack.transcripts.types import ExportedSession
+
+    parent, *_ = layout
+    repo, state = GitRepo(parent), AgitrackState(parent, default_backend="claude")
+    routing.routing_floor(state)
+    begun = time.time()
+    state.data["companions_since"] = begun
+    turns = [_turn("old work", parent / "old.py", started=begun - 600), _turn("new work", parent / "new.py")]
+    recorded: list[str] = []
+
+    def commit(**kwargs):
+        recorded.extend(turn.user_prompt for turn in kwargs["turns"])
+        return True
+
+    candidate = routing.Candidate("codex", "s-beside", str(parent), None, time.time(), here=True)
+    monkeypatch.setattr(routing, "candidates", lambda root, since, full=False, here=False: [candidate])
+    monkeypatch.setattr(routing, "export_candidate", lambda c: ExportedSession("s-beside", "m", None, turns))
+    routing._PROCESSED.clear()
+    routing.record_elsewhere(repo, state, commit_fn=commit, debug_fn=lambda _m: None, home=("claude", None))
+    assert recorded == ["new work"]
+
+
+def test_without_a_followed_conversation_named_only_other_folders_are_routed(layout, monkeypatch):
+    """A caller that does not say which conversation it follows records this folder's own
+    conversations itself, so the routing pass must not record them too."""
+    parent, *_ = layout
+    asked: list[bool] = []
+    monkeypatch.setattr(routing, "candidates", lambda root, since, full=False, here=False: asked.append(here) or [])
+    routing.record_elsewhere(
+        GitRepo(parent),
+        AgitrackState(parent, default_backend="claude"),
+        commit_fn=lambda **_k: None,
+        debug_fn=lambda _m: None,
+    )
+    assert asked == [False]

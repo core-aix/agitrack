@@ -2315,6 +2315,8 @@ class BackgroundRunner:
         """The conversation started in this repository: every turn except those that edited
         only OTHER tracked repositories (which record them themselves, see agitrack.routing)."""
         session_id = self._tracked_session_id()
+        # Every other conversation here is recorded beside this one (`_process_elsewhere`).
+        self._home_conversation = (self.state.backend, session_id)
         if session_id is None:
             self._debug("no human-driven session in this repo; nothing to export")
             return False
@@ -2361,7 +2363,9 @@ class BackgroundRunner:
 
     def _process_elsewhere(self, *, require_complete: bool = True, at_commit: bool = False) -> bool:
         """Record the turns of conversations started in ANOTHER folder (a parent directory, a
-        sibling checkout, anywhere) that edited files in this repository (agitrack.routing)."""
+        sibling checkout, anywhere) that edited files in this repository, and of every conversation
+        started HERE other than the one `_process_home` follows: a second agent running beside it
+        (agitrack.routing)."""
         now = time.monotonic()
         if not at_commit and require_complete:
             if now - getattr(self, "_elsewhere_checked_at", 0.0) < self._ELSEWHERE_EVERY_SECONDS:
@@ -2375,6 +2379,7 @@ class BackgroundRunner:
             require_complete=require_complete,
             at_commit=at_commit,
             note_running_fn=self._note_running_elsewhere,
+            home=getattr(self, "_home_conversation", None) or (self.state.backend, None),
         )
 
     def _note_running_elsewhere(self, running: bool) -> None:

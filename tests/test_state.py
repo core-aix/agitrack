@@ -661,3 +661,28 @@ def test_repo_state_with_a_utf8_bom_is_read_not_quarantined(tmp_path):
 
     assert AgitrackState(repo.repo).backend == "opencode"
     assert not state_path.with_name("state.json.bak").exists()  # not quarantined as corrupt
+
+
+def test_a_mid_turn_capture_is_kept_per_conversation(tmp_path):
+    """Two agents can be mid-turn when one commit is made. Each capture is kept for its own
+    conversation, or the second overwrote the first and the first's rest was counted in full."""
+    state = AgitrackState(tmp_path, default_backend="claude")
+    state.set_partial_turn_usage("s-a", "u-a", {"output": 10})
+    state.set_partial_turn_usage("s-b", "u-b", {"output": 20})
+    assert state.partial_turn_usage("s-a")["user_id"] == "u-a"
+    assert state.partial_turn_usage("s-b")["user_id"] == "u-b"
+    assert state.partial_turn_usage()["user_id"] == "u-b"  # the most recent, with no conversation named
+    state.clear_partial_turn_usage("s-b")
+    reloaded = AgitrackState(tmp_path, default_backend="claude")
+    assert reloaded.partial_turn_usage("s-a")["user_id"] == "u-a"
+    assert reloaded.partial_turn_usage("s-b") is None
+
+
+def test_a_mid_turn_capture_in_the_older_single_slot_is_still_read(tmp_path):
+    state = AgitrackState(tmp_path, default_backend="claude")
+    state.data["partial_turn_tokens"] = {"session_id": "s-a", "user_id": "u-a", "usage": {}}
+    assert state.partial_turn_usage("s-a")["user_id"] == "u-a"
+    assert state.partial_turn_usage("s-b") is None
+    state.clear_partial_turn_usage("s-a")
+    assert state.partial_turn_usage() is None
+    assert "partial_turn_tokens" not in state.data

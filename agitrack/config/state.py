@@ -55,6 +55,9 @@ _EXCLUDE_LINES = (
 DEFAULT_TRACE_MAX_AGE_HOURS = 24.0
 
 
+_ANY_CONVERSATION = object()  # partial_turn_usage: any conversation's capture
+
+
 class AgitrackState:
     def __init__(self, repo: Path, *, default_backend: str | None = None) -> None:
         self.repo = repo
@@ -797,9 +800,28 @@ class AgitrackState:
     # now-larger turn again — the mechanism behind the 13-26x token inflation seen on
     # days with restarts mid-turn (2026-07-25).
 
-    def partial_turn_usage(self) -> dict | None:
-        record = self.data.get("partial_turn_tokens")
-        return record if isinstance(record, dict) else None
+    # One record PER CONVERSATION: several agents can run in one repository at once, and a commit
+    # made while two of them are mid-turn captures both. A single slot let the second capture
+    # overwrite the first, whose rest was then counted again in full. ``partial_turn_tokens`` is
+    # the older single-slot form, still read.
+
+    def _partial_records(self) -> dict[str, dict]:
+        records: dict[str, dict] = {}
+        legacy = self.data.get("partial_turn_tokens")
+        if isinstance(legacy, dict):
+            records[str(legacy.get("session_id") or "")] = legacy
+        by_session = self.data.get("partial_turn_tokens_by_session")
+        if isinstance(by_session, dict):
+            records.update({str(k): v for k, v in by_session.items() if isinstance(v, dict)})
+        return records
+
+    def partial_turn_usage(self, session_id: str | None | object = _ANY_CONVERSATION) -> dict | None:
+        """What a commit captured of *session_id*'s turn while it ran, or None. With no argument,
+        the most recent capture of any conversation."""
+        records = self._partial_records()
+        if session_id is _ANY_CONVERSATION:
+            return list(records.values())[-1] if records else None
+        return records.get(str(session_id or ""))
 
     def set_partial_turn_usage(
         self,
@@ -817,12 +839,28 @@ class AgitrackState:
             record["messages"] = [m for m in messages if isinstance(m, str)]
         if followups is not None:
             record["followups"] = followups
-        self.data["partial_turn_tokens"] = record
+        records = self._partial_records()
+        records.pop(str(session_id or ""), None)  # re-inserted last: the most recent capture
+        records[str(session_id or "")] = record
+        self.data.pop("partial_turn_tokens", None)
+        self.data["partial_turn_tokens_by_session"] = records
         self.save()
 
-    def clear_partial_turn_usage(self) -> None:
-        if self.data.pop("partial_turn_tokens", None) is not None:
-            self.save()
+    def clear_partial_turn_usage(self, session_id: str | None | object = _ANY_CONVERSATION) -> None:
+        """Forget *session_id*'s capture (every conversation's with no argument)."""
+        records = self._partial_records()
+        if not records:
+            return
+        if session_id is _ANY_CONVERSATION:
+            records = {}
+        elif records.pop(str(session_id or ""), None) is None:
+            return
+        self.data.pop("partial_turn_tokens", None)
+        if records:
+            self.data["partial_turn_tokens_by_session"] = records
+        else:
+            self.data.pop("partial_turn_tokens_by_session", None)
+        self.save()
 
     def pending_token_usage(self) -> dict[str, int | None]:
         usage = dict(self._default()["pending_token_usage"])
