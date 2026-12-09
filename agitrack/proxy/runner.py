@@ -10141,6 +10141,8 @@ class ProxyRunner(BranchWatchMixin, ManualCommitsMixin, SessionSharingMixin, Upd
                 require_complete=not at_commit,
                 at_commit=at_commit,
                 note_running_fn=self._note_running_elsewhere,
+                # Agents the person runs here in other terminals are recorded beside this one.
+                home=(self.state.backend, self.state.backend_session_id),
             )
         except Exception as error:
             self._debug(f"recording other folders' conversations failed: {error!r}")
