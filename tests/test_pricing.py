@@ -43,7 +43,7 @@ def test_a_free_model_is_treated_as_unpriced_not_as_zero():
 
 
 def test_a_model_newer_than_the_reference_borrows_its_familys_newest_price():
-    newest_opus = pricing.rates_for("claude", "claude-opus-5-5")
+    newest_opus = pricing.rates_for("claude", "claude-opus-5-6")
     future = pricing.rates_for("claude", "claude-opus-6-1")
     assert future is not None
     assert (future.input, future.output, future.cache_read) == (
@@ -51,7 +51,7 @@ def test_a_model_newer_than_the_reference_borrows_its_familys_newest_price():
         newest_opus.output,
         newest_opus.cache_read,
     )
-    assert future.estimated_from == "claude-opus-5-5"
+    assert future.estimated_from == "claude-opus-5-6"
     # Not the newest of ANOTHER family (Fable costs more than Opus).
     assert future.input != pricing.rates_for("claude", "claude-fable-5-1").input
     # Within a family, the newest model not newer than the request: 4.9 sits between 4.8 and 5.
