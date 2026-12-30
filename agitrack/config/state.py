@@ -488,14 +488,23 @@ class AgitrackState:
         return str(value) if value else None
 
     def set_backend_message_id(
-        self, session_id: str | None, message_id: str | None, *, marked_at: float | None = None
+        self,
+        session_id: str | None,
+        message_id: str | None,
+        *,
+        marked_at: float | None = None,
+        followed: bool = True,
     ) -> None:
         """Advance the committed watermark for *session_id*: the primary single value (so all
         existing readers/resetters keep working) and the per-conversation map entry, together
         in one save. ``marked_at`` (the watermark turn's end time) backs turns_after's
         safe fallback when a compaction later reshapes turn boundaries and the id stops
-        matching — without it, a lost mark once re-exported a whole 20-day session."""
-        self.data["last_backend_message_id"] = message_id
+        matching — without it, a lost mark once re-exported a whole 20-day session.
+
+        ``followed=False`` marks a thread that is not the conversation being tracked (a sub-agent
+        the user talked to directly): only its own entry moves."""
+        if followed:
+            self.data["last_backend_message_id"] = message_id
         ids = dict(self.data.get("backend_message_ids") or {})
         marks = dict(self.data.get("backend_message_marked_at") or {})
         if session_id:

@@ -297,7 +297,8 @@ flowchart TD
 The per-conversation commit watermark makes this exact even when you switch conversations inside the
 backend (a `/resume` or a new conversation, tested on both backends): aGiTrack follows the newest
 session and counts each conversation's turns exactly once, and sub-agent tokens are folded into the
-launching turn. `agitrack -b stop` records any final turn (folding it in auto mode) and removes its
+turn that asked for the work. What you say directly to a sub-agent is recorded too, as an exchange of
+its own that names the sub-agent. `agitrack -b stop` records any final turn (folding it in auto mode) and removes its
 per-run fold hooks (the persistent auto-track `pre-commit` hook stays, so a later commit still tracks).
 Re-running `agitrack -b` over a running tracker (to load an update, or to switch commit mode)
 records the turns that have finished but leaves a turn still running to the new tracker, which

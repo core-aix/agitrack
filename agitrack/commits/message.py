@@ -296,6 +296,7 @@ def build_agent_commit_message(
     backend_version: str | None = None,
     reasoning_effort: str | None = None,
     conversation_anchor: str | None = None,
+    direct_anchors: list[str] | None = None,
     token_usage: dict[str, int | None] | None = None,
     trace_max_age_hours: float | None = DEFAULT_TRACE_MAX_AGE_HOURS,
     session_name: str | None = None,
@@ -340,6 +341,7 @@ def build_agent_commit_message(
             backend_version=backend_version,
             reasoning_effort=reasoning_effort,
             conversation_anchor=conversation_anchor,
+            direct_anchors=direct_anchors,
             token_usage=token_usage,
             trace_max_age_hours=trace_max_age_hours,
             session_name=session_name,
@@ -506,6 +508,56 @@ read as the user asking the same thing twice, and the timeline listed it once wh
 messages carried it). Like an event it opens a turn for the age cap, and it is never a speaker."""
 
 
+# The note after a message the user sent straight to a sub-agent (or after the note that opens a
+# turn of that exchange without one). The dashboard reads the name back out of it
+# (direct_talk_name), so the words around it are part of the format.
+DIRECT_TALK_OPENING = "Said directly between the user and the sub-agent"
+DIRECT_TALK_NOTE = DIRECT_TALK_OPENING + ' "{name}", not the main agent. The reply below is the sub-agent\'s own.'
+_DIRECT_TALK_RE = re.compile(re.escape(DIRECT_TALK_OPENING) + r' "([^"]*)"')
+
+# How each note written into a trace begins. A note follows a message with no heading of its own,
+# so this is what tells it from a message that merely ends by quoting something.
+EVENT_OPENING = "The agent was woken here by a background event"
+STILL_RUNNING_OPENING = "This turn was still running when this commit was made"
+CONTINUED_OPENING = "Continued from the interaction recorded in the previous commit"
+ENDED_OPENING = "The turn ended without a final reply from the agent"
+TRACE_NOTE_OPENINGS = (
+    EVENT_OPENING,
+    STILL_RUNNING_OPENING,
+    CONTINUED_OPENING,
+    ENDED_OPENING,
+    DIRECT_TALK_OPENING,
+)
+
+
+def split_trace_notes(text: str, *, keep: tuple[str, ...] = ()) -> tuple[str, list[str]]:
+    """A trace section's own words, and the notes that end it, in order, each on one line. A note
+    opening with one of *keep* is reported but also left in the text."""
+    lines = text.rstrip().splitlines()
+    notes: list[str] = []
+    kept: list[str] = []
+    while lines:
+        end = len(lines)
+        while end and lines[end - 1].lstrip().startswith(">"):
+            end -= 1
+        block = lines[end:]
+        quote = " ".join(line.lstrip()[1:].strip() for line in block).strip()
+        if not quote.startswith(TRACE_NOTE_OPENINGS):
+            break
+        notes.insert(0, quote)
+        if keep and quote.startswith(keep):
+            kept = ["", *block, *kept]
+        lines = lines[:end]
+        while lines and not lines[-1].strip():
+            lines.pop()
+    return "\n".join([*lines, *kept]) if notes else text, notes
+
+
+def direct_talk_name(notes: list[str]) -> str:
+    """The sub-agent *notes* say a message was sent to, "" for one sent to the main agent."""
+    return next((match.group(1) for note in notes if (match := _DIRECT_TALK_RE.match(note))), "")
+
+
 def _trace_role_lines(item: dict, repo_root: str | Path | None = None) -> list[str]:
     """The rendered lines for one trace entry — its "## User"/"## Agent" role heading plus the
     masked, heading-nested body — or an EMPTY list when the entry has no textual content. A
@@ -573,6 +625,7 @@ def _trace_and_metadata_lines(
     backend_version: str | None = None,
     reasoning_effort: str | None = None,
     conversation_anchor: str | None = None,
+    direct_anchors: list[str] | None = None,
     session_name: str | None,
     covered_commits: list[str] | None,
     summary_metadata: list[str] | None = None,
@@ -651,6 +704,10 @@ def _trace_and_metadata_lines(
     # exposes a message id for the turn.
     if conversation_anchor:
         lines.append(f"conversation_anchor: {conversation_anchor}")
+    # The same pointer for each sub-agent the user talked to directly: its thread is a separate
+    # one, so the conversation's anchor cannot say how much of it this commit covers.
+    if direct_anchors:
+        lines.append(f"direct_anchors: {' '.join(direct_anchors)}")
     if covered_commits:
         # The backend-made commits this trace/metadata accounts for (#35).
         # Those commits are never rewritten, so the hashes stay valid (#58).
@@ -807,7 +864,8 @@ def _note_block(text: str) -> list[str]:
     """Wrap *text* as a Markdown blockquote (``>`` on every line) within the body width.
     The note is plain prose (no code/indentation to preserve), so collapse whitespace and
     drop the wrap padding for clean, evenly-filled quote lines."""
-    wrapped = wrap(" ".join(text.split()), width=MAX_BODY_WIDTH - 2) or [""]
+    # Never broken at a hyphen: the lines are joined with spaces to read the note back.
+    wrapped = wrap(" ".join(text.split()), width=MAX_BODY_WIDTH - 2, break_on_hyphens=False) or [""]
     return [f"> {line}" for line in wrapped]
 
 

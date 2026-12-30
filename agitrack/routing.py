@@ -450,6 +450,10 @@ def record_elsewhere(
             turn_filter = router.foreign_filter(candidate.cwd, floor=floor)
         last = exported.turns[-1]
         running_this = not _finished(last) and turn_filter(last)
+        answering = set(getattr(exported, "live_subagent_ids", None) or [])
+        running_this = running_this or any(
+            turn.agent_id in answering and not _finished(turn) and turn_filter(turn) for turn in exported.direct_turns
+        )
         running_here = running_here or running_this
         # Session sets its per-session fields dynamically, so it is used untyped here (as the
         # background runner's _bare_session does).

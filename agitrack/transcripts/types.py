@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Callable
 
 from agitrack.backends.base import TokenUsage
 
@@ -108,6 +109,11 @@ class SessionTurn:
     # BEFORE it stopped ("I'll revise the figure..."), which reads as the turn's answer. Empty
     # when the turn ended normally or the backend records no reason.
     error: str = ""
+    # Set on a turn the user held DIRECTLY with a sub-agent (see ``transcripts/direct.py``): the
+    # id of the sub-agent's own thread, which is also what its commit watermark is keyed on, and
+    # the name to show for it. Empty on every turn of the main conversation.
+    agent_id: str = ""
+    agent_name: str = ""
 
 
 @dataclass
@@ -151,6 +157,15 @@ class ExportedSession:
     # (``spawn_agent`` with no ``wait_agent``); OpenCode's ``task`` returns the child's result
     # to the calling turn, so its turn cannot end while a sub-agent runs and the list stays empty.
     live_subagent_ids: list[str] = field(default_factory=list)
+    # What the user said DIRECTLY to this conversation's sub-agents, each exchange a turn of its
+    # own (``SessionTurn.agent_id`` set), oldest first. Kept apart from ``turns`` because each
+    # sub-agent's thread moves on its own: an exchange can end after a main turn that began later,
+    # so one watermark could not say which of the two lists' turns are recorded.
+    direct_turns: list[SessionTurn] = field(default_factory=list)
+
+    def all_turns(self) -> list[SessionTurn]:
+        """The main conversation's turns and the direct exchanges, in the order they began."""
+        return merge_direct_turns(self.turns, self.direct_turns)
 
 
 @dataclass
@@ -165,6 +180,66 @@ class SessionRef:
     # rather than typed by a human. Such transcripts are work an agent fanned out, not a
     # conversation to track or resume — see `agitrack.transcripts.claude.list_sessions`.
     programmatic: bool = False
+
+
+def merge_direct_turns(turns: list[SessionTurn], direct: list[SessionTurn]) -> list[SessionTurn]:
+    """*direct* placed among *turns* by when each began, neither list reordered within itself. A
+    main turn still RUNNING goes last whatever it began before: the record of it stops mid-way,
+    and an exchange written after it would read as its continuation."""
+    if not direct:
+        return list(turns)
+    merged = list(turns)
+    running = merged.pop() if merged and not (merged[-1].complete or merged[-1].interrupted) else None
+    at = 0
+    for exchange in sorted(direct, key=lambda turn: turn.started_at or 0):
+        began = exchange.started_at or 0
+        while at < len(merged) and (merged[at].started_at or 0) <= began:
+            at += 1
+        merged.insert(at, exchange)
+        at += 1
+    return merged if running is None else [*merged, running]
+
+
+def direct_turns_after(
+    session: ExportedSession,
+    mark_for: Callable[[str], tuple[str | None, float | None]],
+    *,
+    main_mark: str | None,
+    main_marked_at: float | None,
+) -> list[SessionTurn]:
+    """The direct exchanges not recorded yet, oldest first.
+
+    Each sub-agent's thread has its own watermark, ``mark_for(agent_id) -> (message id, marked
+    at)``, read exactly as the main conversation's is. A thread with none was either never talked
+    to before now, or was talked to while an aGiTrack that did not record it was running; what
+    ended before the main conversation's own watermark is the latter, already in history, and is
+    not claimed after the fact."""
+    if not session.direct_turns:
+        return []
+    floor = main_marked_at
+    if main_mark and floor is None:
+        marked = next((t for t in session.turns if main_mark in (t.assistant_message_id, t.user_message_id)), None)
+        marked = marked or (session.turns[-1] if session.turns else None)
+        floor = (marked.ended_at or marked.started_at) if marked else None
+    threads: dict[str, list[SessionTurn]] = {}
+    for turn in session.direct_turns:
+        threads.setdefault(turn.agent_id, []).append(turn)
+    fresh: list[SessionTurn] = []
+    for agent_id, turns in threads.items():
+        mark, marked_at = mark_for(agent_id)
+        if mark:
+            thread = ExportedSession(session_id=agent_id, model=None, updated=None, turns=turns)
+            fresh.extend(turns_after(thread, mark, marked_at=marked_at))
+        elif main_mark and floor:
+            fresh.extend(t for t in turns if not turn_over(t) or (t.ended_at or t.started_at or floor) >= floor)
+        else:
+            fresh.extend(turns)
+    return sorted(fresh, key=lambda turn: turn.started_at or 0)
+
+
+def turn_over(turn: SessionTurn) -> bool:
+    """Whether the turn can receive nothing more (finished, or stopped by the user)."""
+    return turn.complete or turn.interrupted
 
 
 def turns_after(

@@ -27,12 +27,14 @@ import re
 import sqlite3
 import time
 import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from agitrack import paths
 from agitrack.backends.base import TokenUsage
 from agitrack.fileio import safe_is_dir
 from agitrack.transcripts import capabilities as caps
+from agitrack.transcripts import direct
 from agitrack.transcripts.edits import merge_edits_by_path, tracked_edit
 from agitrack.transcripts.shell_edits import edits_from_shell
 from agitrack.transcripts.types import (
@@ -644,7 +646,7 @@ def parse_rows(
     *,
     collect_edits: bool = False,
     mcp_servers=(),
-    subagent_work: "dict[str, tuple[TokenUsage, list[FileEdit]]] | None" = None,
+    subagent_work: "dict[str, _ChildWork] | None" = None,
 ) -> list[SessionTurn]:
     """Codex rollout records → :class:`SessionTurn` objects, one per user prompt.
 
@@ -669,9 +671,18 @@ def parse_rows(
     # double-counts the reply text.
     seen_messages: set[str] = set()
 
-    def close(turn: dict, *, complete: bool) -> None:
+    # Sub-agents already credited to a turn: each is counted once, with the turn that launched it.
+    credited: set[str] = set()
+
+    def close(turn: dict, *, complete: bool, before: int | None = None) -> None:
         turn["complete"] = complete
-        turns.append(_finalize(turn, mcp_servers=mcp_servers, subagent_work=subagent_work or {}))
+        # A sub-agent names the turn that launched it in its own rollout, whether or not anything
+        # ever waited on it. ``before`` bounds a turn that was split in two (see _direct_rows).
+        for child, work in (subagent_work or {}).items():
+            if work.launched_in and work.launched_in == _base_turn_id(turn["turn_id"]) and child not in credited:
+                if before is None or (work.launched_at or 0) < before:
+                    turn["child_thread_ids"].append(child)
+        turns.append(_finalize(turn, mcp_servers=mcp_servers, subagent_work=subagent_work or {}, credited=credited))
 
     for row in rows:
         kind, payload_kind = _row_kind(row)
@@ -683,7 +694,8 @@ def parse_rows(
                 # A new task with the previous one still open means the previous turn never
                 # completed — an interrupt (Esc) or a crash. Close it as INCOMPLETE rather than
                 # merging the two prompts, so the trace keeps one turn per prompt.
-                close(current, complete=False)
+                same = _base_turn_id(current["turn_id"]) == _base_turn_id(str(payload.get("turn_id") or ""))
+                close(current, complete=False, before=stamp if same else None)
             current = _new_turn()
             current["backend_version"] = rollout_version or None
             current["turn_id"] = str(payload.get("turn_id") or "")
@@ -849,7 +861,7 @@ def _classify_tool(name: str, payload: dict, turn: dict) -> None:
 
 
 def _finalize(
-    turn: dict, *, mcp_servers=(), subagent_work: dict[str, tuple[TokenUsage, list[FileEdit]]]
+    turn: dict, *, mcp_servers=(), subagent_work: "dict[str, _ChildWork]", credited: set[str] | None = None
 ) -> SessionTurn:
     messages = [text for text in turn["agent_messages"] if text]
     tokens = turn["tokens"]
@@ -861,9 +873,14 @@ def _finalize(
     # TokenUsage again and list it twice in the turn's provenance.
     for child in dict.fromkeys(turn["child_thread_ids"]):
         work = subagent_work.get(child)
-        if work is not None:
-            tokens.add(work[0])
-            turn["edits"].extend(work[1])  # the delegated file changes belong to this turn
+        elsewhere = work is not None and work.launched_in not in ("", _base_turn_id(turn["turn_id"]))
+        # A turn that only WAITED on a sub-agent an earlier one launched does not count its work
+        # again; both name it.
+        if work is not None and not elsewhere and (credited is None or child not in credited):
+            tokens.add(work.tokens)
+            turn["edits"].extend(work.edits)  # the delegated file changes belong to this turn
+            if credited is not None:
+                credited.add(child)
         subagents.append(_agent_nickname(child) or child)
     if turn["spawn_count"] and not turn["child_thread_ids"]:
         # The turn demonstrably spawned an agent but never waited on it, so no child id is
@@ -1097,14 +1114,46 @@ def _spawned_thread_ids(session_id: str) -> list[str]:
     return [str(row.get("child_thread_id") or "") for row in rows if row.get("child_thread_id")]
 
 
+@dataclass
+class _ChildWork:
+    """What one sub-agent thread holds: its delegated consumption and edits (nested sub-agents
+    included), the exchanges the user held with it directly (nested ones' too), and which turn of
+    its parent launched it, when."""
+
+    tokens: TokenUsage
+    edits: list[FileEdit]
+    exchanges: list[SessionTurn] = field(default_factory=list)
+    answering: list[str] = field(default_factory=list)
+    later: list[direct.Handover] = field(default_factory=list)
+    launched_in: str = ""
+    launched_at: int | None = None
+
+
+def _base_turn_id(turn_id: str) -> str:
+    """The id Codex gave the turn, for one :func:`_direct_rows` split in two."""
+    return turn_id.partition("#")[0]
+
+
+def _launch(rows: list[dict]) -> tuple[str, int | None]:
+    """The parent turn that launched this sub-agent, and when: its first turn names it. (A
+    sub-agent started with the parent's context repeats the parent's own turns first, and those
+    name none.)"""
+    for row in rows:
+        if _row_kind(row)[1] == "task_started":
+            parent = _as_dict(_payload(row).get("turn_attribution")).get("parent_turn_id")
+            if isinstance(parent, str) and parent:
+                return parent, _row_time(row)
+    return "", None
+
+
 def _subagent_work(
     session_id: str,
     visited: set[str] | None = None,
     *,
     extra_children: list[str] | None = None,
     collect_edits: bool = False,
-) -> dict[str, tuple[TokenUsage, list[FileEdit]]]:
-    """``child thread id -> (its total consumption, the files it changed)``, recursing through
+) -> dict[str, _ChildWork]:
+    """``child thread id -> its total consumption and the files it changed``, recursing through
     nested spawns.
 
     Edits are collected as well as tokens because a sub-agent's thread is excluded from the
@@ -1117,41 +1166,143 @@ def _subagent_work(
     the stack blew, taking down the commit that was merely trying to count tokens.
     """
     visited = visited if visited is not None else set()
-    totals: dict[str, tuple[TokenUsage, list[FileEdit]]] = {}
+    totals: dict[str, _ChildWork] = {}
     children = list(dict.fromkeys([*(extra_children or []), *_spawned_thread_ids(session_id)]))
     for child in children:
         if child in visited:
             continue
         visited.add(child)
+        path = session_transcript_path(child)
+        rows = _read_rows(path) if path is not None else []
+        nested = _subagent_work(
+            child, visited, extra_children=_children_named_in(rows) if rows else None, collect_edits=collect_edits
+        )
         usage = TokenUsage()
         edits: list[FileEdit] = []
         file_state: dict[str, str] = {}
-        path = session_transcript_path(child)
-        if path is not None:
-            child_cwd = str(_session_meta(_read_rows(path)).get("cwd") or "")
-            for row in _read_rows(path):
-                _, payload_kind = _row_kind(row)
-                payload = _payload(row)
-                if payload_kind == "token_count":
-                    block = _as_dict(_as_dict(payload.get("info")).get("last_token_usage"))
-                    if block:
-                        usage.add(_turn_tokens(block, subagent=True))
-                elif collect_edits and payload_kind == "patch_apply_end":
-                    edits.extend(_patch_edits(payload, file_state))
-                elif collect_edits and payload_kind == "item_completed":
-                    item = _as_dict(payload.get("item"))
-                    if str(item.get("type") or "") == "FileChange":
-                        edits.extend(_patch_edits(item, file_state))
-                elif collect_edits and payload_kind in ("function_call", "custom_tool_call"):
-                    # A sub-agent reaches for the shell as readily as the thread that spawned
-                    # it, and only `apply_patch` was being read here.
-                    for command, workdir in _shell_commands(_tool_name(payload), payload):
-                        edits.extend(edits_from_shell(file_state, command, cwd=workdir or child_cwd))
-        for nested_usage, nested_edits in _subagent_work(child, visited, collect_edits=collect_edits).values():
-            usage.add(nested_usage)
-            edits.extend(nested_edits)
-        totals[child] = (usage, edits)
+        child_cwd = str(_session_meta(rows).get("cwd") or "") if rows else ""
+        for row in rows:
+            _, payload_kind = _row_kind(row)
+            payload = _payload(row)
+            if payload_kind == "token_count":
+                block = _as_dict(_as_dict(payload.get("info")).get("last_token_usage"))
+                if block:
+                    usage.add(_turn_tokens(block, subagent=True))
+            elif collect_edits and payload_kind == "patch_apply_end":
+                edits.extend(_patch_edits(payload, file_state))
+            elif collect_edits and payload_kind == "item_completed":
+                item = _as_dict(payload.get("item"))
+                if str(item.get("type") or "") == "FileChange":
+                    edits.extend(_patch_edits(item, file_state))
+            elif collect_edits and payload_kind in ("function_call", "custom_tool_call"):
+                # A sub-agent reaches for the shell as readily as the thread that spawned
+                # it, and only `apply_patch` was being read here.
+                for command, workdir in _shell_commands(_tool_name(payload), payload):
+                    edits.extend(edits_from_shell(file_state, command, cwd=workdir or child_cwd))
+        for inner in nested.values():
+            direct.fold_in(inner.tokens, inner.edits, inner.later)
+            usage.add(inner.tokens)
+            edits.extend(inner.edits)
+        launched_in, launched_at = _launch(rows)
+        work = _ChildWork(tokens=usage, edits=edits, launched_in=launched_in, launched_at=launched_at)
+        for inner in nested.values():
+            work.exchanges.extend(inner.exchanges)
+            work.answering.extend(inner.answering)
+        totals[child] = work
+        # A turn of its own names the parent's turn that asked for it, unless the user did.
+        handed = {
+            f"{_payload(row).get('turn_id')}:user"
+            for row in rows
+            if _row_kind(row)[1] == "task_started"
+            and _as_dict(_payload(row).get("turn_attribution")).get("parent_turn_id")
+        }
+        thread, opened_by_user = _direct_rows(rows, child)
+        if not opened_by_user and len(handed) < 2:
+            continue
+        # It was sent more than the task it was launched with. Read it as a conversation, so each
+        # exchange with the user is a turn with its own reply, tokens and edits.
+        parts = direct.split(
+            parse_rows(thread, collect_edits=collect_edits, subagent_work=nested),
+            usage,
+            from_user=opened_by_user,
+            handed=handed,
+            agent_id=child,
+            agent_name=direct.clean_name(_agent_nickname(child)),
+            last_write=_mtime(path) if path is not None else None,
+        )
+        work.tokens, work.edits, work.later = parts.tokens, parts.edits, parts.later
+        work.exchanges.extend(parts.exchanges)
+        if parts.answering:
+            work.answering.append(child)
     return totals
+
+
+def _direct_rows(rows: list[dict], thread_id: str) -> tuple[list[dict], set[str]]:
+    """A sub-agent's rollout as an ordinary conversation for :func:`parse_rows`, and the user
+    message ids of the turns the USER opened.
+
+    The ``response_item`` a message is stored as says nothing about who sent it: the main agent's
+    ``send_input`` reads exactly like a person typing (its provenance says "user" too, verified
+    live). The ``item_completed`` record of the same message does: Codex gives a message that came
+    from its own composer a ``client_id``, and no other. So the messages are taken from those
+    records alone. One sent while the sub-agent was at work on what it was delegated opens a turn
+    of its own there, under the running turn's id plus a suffix; one sent while it is already
+    answering the user is a follow-up in that answer."""
+    if not any(_user_item(row, thread_id)[1] for row in rows):
+        return rows, set()
+    out: list[dict] = []
+    opened: set[str] = set()
+    context: dict | None = None  # the running turn's model and effort, which a split repeats
+    turn_id = ""
+    prompted = with_user = False
+    for row in rows:
+        kind, payload_kind = _row_kind(row)
+        if payload_kind == "task_started":
+            turn_id, prompted, with_user, context = str(_payload(row).get("turn_id") or ""), False, False, None
+        elif kind == "turn_context":
+            context = row
+        elif payload_kind == "user_message" or (
+            kind == "response_item" and payload_kind == "message" and _payload(row).get("role") == "user"
+        ):
+            continue
+        text, client_id = _user_item(row, thread_id)
+        if not text:
+            out.append(row)
+            continue
+        if client_id and not with_user:
+            opener = turn_id
+            if prompted:
+                opener = f"{turn_id}#{client_id}"
+                started = {"type": "task_started", "turn_id": opener}
+                out.append({"type": "event_msg", "timestamp": row.get("timestamp"), "payload": started})
+                if context is not None:
+                    out.append(context)
+            opened.add(f"{opener}:user")
+            with_user = True
+        elif not client_id and with_user:
+            continue  # the main agent, writing while the user is being answered
+        prompted = True
+        message = {"type": "user_message", "message": text}
+        out.append({"type": "event_msg", "timestamp": row.get("timestamp"), "payload": message})
+    return out, opened
+
+
+def _user_item(row: dict, thread_id: str) -> tuple[str, str]:
+    """``(text, client id)`` of a message recorded as sent to this thread, else two blanks."""
+    if _row_kind(row)[1] != "item_completed":
+        return "", ""
+    payload = _payload(row)
+    item = _as_dict(payload.get("item"))
+    if item.get("type") != "UserMessage" or payload.get("thread_id") not in (None, thread_id):
+        return "", ""
+    text = _flat_text(item.get("content")).strip()
+    client_id = item.get("client_id")
+    return text, client_id if text and isinstance(client_id, str) else ""
+
+
+def _children_named_in(rows: list[dict]) -> list[str]:
+    """Every sub-agent thread this conversation's own rows name, as launched or waited on."""
+    return list(dict.fromkeys([*_child_ids_in_rows(rows), *_spawned_agent_ids_in_rows(rows)]))
 
 
 # --- session discovery -------------------------------------------------------
@@ -1523,22 +1674,27 @@ def export_session_at(
     if not rows:
         return None
     resolved_id = session_id or _id_from_path(path) or str(_session_meta(rows).get("session_id") or "")
+    work = (
+        _subagent_work(resolved_id, {resolved_id}, extra_children=_children_named_in(rows), collect_edits=collect_edits)
+        if resolved_id
+        else {}
+    )
     turns = parse_rows(
         rows,
         collect_edits=collect_edits,
         mcp_servers=configured_mcp_servers(repo) if repo is not None else (),
-        subagent_work=(
-            _subagent_work(resolved_id, extra_children=_child_ids_in_rows(rows), collect_edits=collect_edits)
-            if resolved_id
-            else {}
-        ),
+        subagent_work=work,
     )
+    direct.credit(turns, [part for child in work.values() for part in child.later])
+    exchanges = [turn for child in work.values() for turn in child.exchanges]
+    live = live_subagent_ids(resolved_id, rows, extra_children=_child_ids_in_rows(rows))
     return ExportedSession(
         session_id=resolved_id,
         model=session_model(resolved_id) if resolved_id else None,
         updated=int(_mtime(path)) or None,
         turns=turns,
-        live_subagent_ids=live_subagent_ids(resolved_id, rows, extra_children=_child_ids_in_rows(rows)),
+        live_subagent_ids=sorted({*live, *(thread for child in work.values() for thread in child.answering)}),
+        direct_turns=sorted(exchanges, key=lambda turn: turn.started_at or 0),
     )
 
 
@@ -1896,18 +2052,38 @@ def recent_sessions(since: float) -> list[tuple[SessionRef, str, Path]]:
     ``(ref, recorded cwd, rollout path)``. Sub-agent threads and headless ``codex exec`` runs
     are left out, as in :func:`list_sessions`."""
     out: list[tuple[SessionRef, str, Path]] = []
+    spoken: dict[str, float] = {}  # conversation -> when a sub-agent of it last wrote anything
     for path in _rollout_files():  # newest mtime first
         updated = _mtime(path)
         if updated <= since:
             break
         header = _read_header(path)
-        if _is_agent_thread(header) or str(header.get("source") or "") == "exec":
+        if _is_agent_thread(header):
+            # The user can talk to a sub-agent without its conversation's own file moving, so a
+            # sub-agent's activity is its conversation's. (`session_id` in a sub-agent's header is
+            # the conversation it belongs to, however deep it was spawned.)
+            root = str(header.get("session_id") or "")
+            spoken[root] = max(updated, spoken.get(root, 0.0))
+            continue
+        if str(header.get("source") or "") == "exec":
             continue
         session_id = _id_from_path(path)
         cwd = header.get("cwd")
         if not session_id or not isinstance(cwd, str) or not cwd:
             continue
         out.append((SessionRef(id=session_id, updated=updated), cwd, path))
+    listed = {ref.id: ref for ref, _cwd, _path in out}
+    for root, updated in spoken.items():
+        ref = listed.get(root)
+        if ref is not None:
+            ref.updated = max(ref.updated, updated)
+            continue
+        found = session_transcript_path(root) if root else None
+        header = _read_header(found) if found is not None else {}
+        cwd = header.get("cwd")
+        if found is None or _is_agent_thread(header) or header.get("source") == "exec" or not isinstance(cwd, str):
+            continue
+        out.append((SessionRef(id=root, updated=updated), cwd, found))
     return out
 
 

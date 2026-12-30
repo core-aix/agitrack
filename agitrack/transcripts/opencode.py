@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from agitrack import paths
@@ -19,7 +20,7 @@ from agitrack.fileio import safe_is_dir
 # them) BEFORE importing ``agitrack.sessions`` below: that package pulls in
 # ``agitrack.commits.actions``, which imports ``SessionTurn`` back from this module, so these
 # names must already exist here or that cycle fails when opencode is the first module imported.
-from agitrack.transcripts import capabilities
+from agitrack.transcripts import capabilities, direct
 from agitrack.transcripts.shell_edits import edits_from_shell
 from agitrack.transcripts.types import ExportedSession, FileEdit, SessionRef, SessionTurn, turns_after
 from agitrack.transcripts.edits import (
@@ -418,17 +419,23 @@ def _export_session_uncached(repo: Path, session_id: str, *, collect_edits: bool
     #
     # `task` BLOCKS: the child's result comes back to the calling turn, so the turn cannot
     # end while a sub-agent is still working and there is never anything to defer a commit
-    # for. That is why `live_subagent_ids` stays empty here while Claude and Codex — whose
-    # sub-agents outlive the launching turn — have to track it. Verified live against
+    # for. That is why `live_subagent_ids` holds only a sub-agent still answering a message the
+    # USER sent it, while Claude and Codex (whose sub-agents outlive the launching turn) have to
+    # track every one. Verified live against
     # opencode 1.18.16: the sub-agent's file was already on disk when the turn's reply landed.
     subagent_work = _collect_subagent_work(repo, session_id, data, collect_edits=collect_edits)
-    return parse_exported_session(
+    exported = parse_exported_session(
         data,
-        subagent_tokens={child: usage for child, (usage, _edits) in subagent_work.items()},
-        subagent_edits={child: edits for child, (_usage, edits) in subagent_work.items()},
+        subagent_tokens={child: work.usage for child, work in subagent_work.items()},
+        subagent_edits={child: work.edits for child, work in subagent_work.items()},
         collect_edits=collect_edits,
         mcp_servers=configured_mcp_servers(repo),
     )
+    direct.credit(exported.turns, [part for work in subagent_work.values() for part in work.later])
+    exchanges = [turn for work in subagent_work.values() for turn in work.exchanges]
+    exported.direct_turns = sorted(exchanges, key=lambda turn: turn.started_at or 0)
+    exported.live_subagent_ids = sorted({child for work in subagent_work.values() for child in work.answering})
+    return exported
 
 
 def _export_data(repo: Path, session_id: str) -> dict | None:
@@ -452,9 +459,21 @@ def _export_data(repo: Path, session_id: str) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+@dataclass
+class _ChildWork:
+    """What one sub-agent session holds: its delegated consumption and edits (nested sub-agents
+    included), and the exchanges the user held with it directly (nested ones' too)."""
+
+    usage: TokenUsage = field(default_factory=TokenUsage)
+    edits: list[FileEdit] = field(default_factory=list)
+    exchanges: list[SessionTurn] = field(default_factory=list)
+    answering: list[str] = field(default_factory=list)
+    later: list[direct.Handover] = field(default_factory=list)
+
+
 def _collect_subagent_work(
     repo: Path, session_id: str, data: dict, *, collect_edits: bool = False
-) -> dict[str | None, tuple[TokenUsage, list[FileEdit]]]:
+) -> dict[str, _ChildWork]:
     """Token usage AND file edits of every sub-agent the session spawned, keyed by the DIRECT
     child session id the parent's ``task`` part references, so `parse_exported_session` can
     attribute each to the turn that launched it. A child's total rolls up its own consumption
@@ -466,48 +485,139 @@ def _collect_subagent_work(
     before: a child session is hidden from `session list`, so nothing else reads it, and every
     file a delegated agent wrote was absent from `--backtrace` — a turn that fanned its work
     out looked like a turn that changed nothing."""
-    out: dict[str | None, tuple[TokenUsage, list[FileEdit]]] = {}
+    out: dict[str, _ChildWork] = {}
     visited: set[str] = {session_id}
+    for child_id, tasks in _delegated_tasks(data).items():
+        if child_id not in visited:
+            out[child_id] = _subagent_work_for_session(repo, child_id, visited, tasks, collect_edits=collect_edits)
+    return out
+
+
+def _delegated_tasks(data: dict) -> dict[str, list[dict]]:
+    """``child session id -> the inputs of the `task` calls that ran it``, oldest first. A call
+    can run an existing child again (``task_id``), so one child may have several."""
+    out: dict[str, list[dict]] = {}
     for message in _as_list(data.get("messages")):
-        for child_id in _task_child_session_ids(message.get("parts")):
-            usage, edits = _subagent_work_for_session(repo, child_id, visited, collect_edits=collect_edits)
-            previous = out.setdefault(child_id, (TokenUsage(), []))
-            previous[0].add(usage)
-            previous[1].extend(edits)
+        for part in _as_list(message.get("parts")):
+            for child_id in _task_child_session_ids([part]):
+                out.setdefault(child_id, []).append(_as_dict(_as_dict(part.get("state")).get("input")))
     return out
 
 
 def _subagent_work_for_session(
-    repo: Path, child_id: str, visited: set[str], *, collect_edits: bool = False
-) -> tuple[TokenUsage, list[FileEdit]]:
+    repo: Path, child_id: str, visited: set[str], tasks: list[dict], *, collect_edits: bool = False
+) -> _ChildWork:
     # A sub-agent child session's own assistant token usage and file edits, PLUS all of its
     # nested sub-agents'. `visited` guards against cycles / re-exporting. The child gets its
     # OWN `file_state`: its work runs inside the parent's turn, so there is no true ordering to
     # share a baseline with, and an isolated one can only miss an overlap rather than corrupt
     # the parent's reconstruction.
-    usage = TokenUsage()
-    edits: list[FileEdit] = []
+    work = _ChildWork()
     if not child_id or child_id in visited:
-        return usage, edits
+        return work
     visited.add(child_id)
     data = _export_data(repo, child_id)
     if data is None:
-        return usage, edits
-    directory = str(_as_dict(data.get("info")).get("directory") or "")
+        return work
+    info = _as_dict(data.get("info"))
+    directory = str(info.get("directory") or "")
+    nested = {
+        grand_id: _subagent_work_for_session(repo, grand_id, visited, grand_tasks, collect_edits=collect_edits)
+        for grand_id, grand_tasks in _delegated_tasks(data).items()
+        if grand_id not in visited
+    }
+    for inner in nested.values():
+        direct.fold_in(inner.usage, inner.edits, inner.later)
+        work.exchanges.extend(inner.exchanges)
+        work.answering.extend(inner.answering)
+    from_user, handed = _message_senders(data, tasks)
+    if from_user or len(handed) > 1:
+        # It was sent more than the task it was launched with. Read it as a conversation, so each
+        # exchange with the user is a turn with its own reply, tokens and edits.
+        parsed = parse_exported_session(
+            data,
+            subagent_tokens={grand_id: inner.usage for grand_id, inner in nested.items()},
+            subagent_edits={grand_id: inner.edits for grand_id, inner in nested.items()},
+            collect_edits=collect_edits,
+            mcp_servers=configured_mcp_servers(repo),
+        )
+        task = tasks[0] if tasks else {}
+        total = TokenUsage()
+        for message in _as_list(data.get("messages")):
+            message_info = _as_dict(message.get("info"))
+            if message_info.get("role") == "assistant":
+                total.add(_subagent_message_tokens(message_info, message.get("parts")))
+        for inner in nested.values():
+            total.add(inner.usage)
+        parts = direct.split(
+            parsed.turns,
+            total,
+            from_user=from_user,
+            handed=handed,
+            agent_id=child_id,
+            agent_name=direct.clean_name(task.get("description"), task.get("subagent_type"), info.get("title")),
+            last_write=_to_seconds(_as_dict(info.get("time")).get("updated")),
+        )
+        work.usage, work.edits, work.later = parts.tokens, parts.edits, parts.later
+        work.exchanges.extend(parts.exchanges)
+        if parts.answering:
+            work.answering.append(child_id)
+        return work
     file_state: dict[str, str] = {}
     for message in _as_list(data.get("messages")):
-        info = _as_dict(message.get("info"))
-        if info.get("role") == "assistant":
-            usage.add(_subagent_message_tokens(info, message.get("parts")))
+        message_info = _as_dict(message.get("info"))
+        if message_info.get("role") == "assistant":
+            work.usage.add(_subagent_message_tokens(message_info, message.get("parts")))
             if collect_edits:
-                edits.extend(_edits_from_parts(message.get("parts"), file_state, cwd=directory))
+                work.edits.extend(_edits_from_parts(message.get("parts"), file_state, cwd=directory))
         for grand_id in _task_child_session_ids(message.get("parts")):
-            nested_usage, nested_edits = _subagent_work_for_session(
-                repo, grand_id, visited, collect_edits=collect_edits
-            )
-            usage.add(nested_usage)
-            edits.extend(nested_edits)
-    return usage, edits
+            if grand_id in nested:
+                inner = nested.pop(grand_id)
+                work.usage.add(inner.usage)
+                work.edits.extend(inner.edits)
+    return work
+
+
+def subagent_session_usage(repo: Path, child_id: str, visited: set[str]) -> TokenUsage:
+    """Everything a sub-agent's session spent, its nested sub-agents included. Tokens only: a live
+    run's totals is all its caller needs, and asking for edits would parse every child's tool
+    calls for a number nobody reads."""
+    work = _subagent_work_for_session(repo, child_id, visited, [])
+    direct.fold_in(work.usage, work.edits, work.later)
+    for turn in work.exchanges:
+        work.usage.add(turn.tokens)
+    return work.usage
+
+
+def _message_senders(data: dict, tasks: list[dict]) -> tuple[set[str], set[str]]:
+    """Ids of the messages in a sub-agent's session that the USER sent it (``opencode run -s
+    <child session>``; the TUI does not let a person type into one), and of those the main agent
+    did.
+
+    OpenCode records them exactly like the main agent's, so they are what is left once those are
+    taken out: the first message is always the delegated task, and each later one the main agent
+    sent is the prompt of one of its ``task`` calls. Text OpenCode wrote itself is marked
+    ``synthetic``."""
+    delegated = [" ".join(str(task.get("prompt") or "").split()) for task in tasks]
+    found: set[str] = set()
+    handed: set[str] = set()
+    first = True
+    for message in _as_list(data.get("messages")):
+        info = _as_dict(message.get("info"))
+        if info.get("role") != "user":
+            continue
+        parts = [part for part in _as_list(message.get("parts")) if isinstance(part, dict)]
+        text = " ".join(_parts_text([part for part in parts if not part.get("synthetic")]).split())
+        message_id = str(info.get("id") or "")
+        if text in delegated:
+            delegated.remove(text)
+            handed.add(message_id)
+        elif first:
+            handed.add(message_id)
+        elif text:
+            found.add(message_id)
+        first = False
+    return found - {""}, handed - {""}
 
 
 def _task_child_session_ids(parts: object) -> set[str]:

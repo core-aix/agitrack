@@ -527,8 +527,8 @@ def test_collect_subagent_tokens_recurses_into_nested_subagents(monkeypatch, tmp
 
     assert set(work) == {"C"}
     # child output 50 + grandchild output 7, accounted once despite the C->G->C cycle.
-    assert work["C"][0].subagent_output == 57
-    assert work["C"][0].subagent_input == 7  # 5 + 2
+    assert work["C"].usage.subagent_output == 57
+    assert work["C"].usage.subagent_input == 7  # 5 + 2
 
 
 def test_opencode_bare_run_is_watchdog_capped(monkeypatch):

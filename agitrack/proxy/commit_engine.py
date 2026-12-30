@@ -72,11 +72,11 @@ from typing import Callable
 
 from agitrack import tracking_gap
 from agitrack.commits import build_agent_commit_message, render_interaction_trace
-from agitrack.commits.message import TRACE_EVENT_ROLE, TRACE_NOTE_ROLE
+from agitrack.commits.message import DIRECT_TALK_NOTE, TRACE_EVENT_ROLE, TRACE_NOTE_ROLE
 from agitrack.git import GitRepo
 from agitrack.transcripts.opencode import SessionTurn
 from agitrack.transcripts import capabilities
-from agitrack.transcripts import turns_after
+from agitrack.transcripts import direct_turns_after, merge_direct_turns, turns_after
 from agitrack.config import AgitrackState
 
 
@@ -238,23 +238,43 @@ def continues_partial_capture(state, turns, session_id: str | None) -> bool:
     new reply, tool step or sub-agent costs some). A turn polled again before it did anything new
     owes nothing, and recording it then wrote the same turn into history a second time, as an
     empty block beside the first (seen live, after a capture made mid-turn)."""
-    record = _capture_for(state, session_id)
-    if not record or not record.get("user_id"):
-        return False
-    if session_id and record.get("session_id") and record.get("session_id") != session_id:
+    return any(_moved_on(state, turn, session_id) for turn in turns)
+
+
+def _moved_on(state, turn, session_id: str | None) -> bool:
+    """Whether *turn* was captured while it ran and has spent more since."""
+    record = _capture_of(state, turn, session_id)
+    if record is None:
         return False
     counted = record.get("usage") or {}
-    for turn in turns:
-        if getattr(turn, "user_message_id", None) != record.get("user_id"):
-            continue
-        tokens = getattr(turn, "tokens", None)
-        now = tokens.to_dict() if tokens is not None else {}
-        return any(
-            isinstance(value, int) and value > int(counted.get(key) or 0)
-            for key, value in now.items()
-            if key != "context"  # the context size is a level, not a count spent
-        )
-    return False
+    tokens = getattr(turn, "tokens", None)
+    now = tokens.to_dict() if tokens is not None else {}
+    return any(
+        isinstance(value, int) and value > int(counted.get(key) or 0)
+        for key, value in now.items()
+        if key != "context"  # the context size is a level, not a count spent
+    )
+
+
+def _thread_of(turn, session_id: str | None) -> str | None:
+    """The thread whose watermark covers *turn*: a sub-agent's own for what the user said to it
+    directly, else the conversation's."""
+    return getattr(turn, "agent_id", "") or session_id
+
+
+def _capture_of(state, turn, session_id: str | None) -> dict | None:
+    """What a commit captured of *turn* while it ran, or None."""
+    thread = _thread_of(turn, session_id)
+    record = _capture_for(state, thread)
+    if not record or not record.get("user_id") or record.get("user_id") != getattr(turn, "user_message_id", None):
+        return None
+    owner = record.get("session_id")
+    return None if thread and owner and owner != thread else record
+
+
+def _last_of_each_thread(turns) -> set[int]:
+    """Positions in *turns* of each thread's newest turn, the only one that can still be running."""
+    return set({getattr(turn, "agent_id", ""): index for index, turn in enumerate(turns)}.values())
 
 
 def _capture_for(state, session_id: str | None) -> dict | None:
@@ -268,13 +288,7 @@ def says_something_new(state, turns, session_id: str | None) -> bool:
     """Whether *turns* hold anything a commit has not already recorded: a turn other than the one
     a previous commit captured mid-flight, or that turn having moved on since. A commit right after
     another, with nothing said in between, must not write the same turn again as an empty block."""
-    record = _capture_for(state, session_id) or {}
-    captured = record.get("user_id")
-    if captured and session_id and record.get("session_id") and record.get("session_id") != session_id:
-        captured = None
-    if any(getattr(turn, "user_message_id", None) != captured for turn in turns):
-        return True
-    return continues_partial_capture(state, turns, session_id)
+    return any(_capture_of(state, turn, session_id) is None or _moved_on(state, turn, session_id) for turn in turns)
 
 
 def turn_is_finished(turn) -> bool:
@@ -409,9 +423,10 @@ class CommitEngine:
         if not mark:
             return
         self.state.set_backend_message_id(
-            self.state.backend_session_id,
+            _thread_of(last, self.state.backend_session_id),
             mark,
             marked_at=(last.ended_at or last.started_at or time.time()),
+            followed=not last.agent_id,
         )
 
     # ------------------------------------------------------------------
@@ -513,12 +528,13 @@ class CommitEngine:
                 cover_with_staged = True
             # Commit (or cover) will happen: accumulate trace and tokens now.
             prompts: list[str] = []
+            newest = _last_of_each_thread(turns)
             for index, turn in enumerate(turns):
                 if redacted(turn):
                     self._add_turn_usage(turn)
                     continue
                 turn_entries, turn_subjects = self._turn_trace(
-                    turn, partial=self._captured_part_of(turn), last=index == len(turns) - 1
+                    turn, partial=self._captured_part_of(turn), last=index in newest
                 )
                 for role, text, starts_turn, at in turn_entries:
                     self.state.append_trace(role, text, starts_turn=starts_turn, at=at)
@@ -544,11 +560,12 @@ class CommitEngine:
             # (role, content, starts_turn, at): `at` is when the turn began, so the trace's age
             # cap can place the entry (see message._limit_trace_age).
             entries: list[tuple[str, str, bool, float | None]] = []
+            newest = _last_of_each_thread(turns)
             for index, turn in enumerate(turns):
                 if redacted(turn):
                     continue
                 turn_entries, turn_subjects = self._turn_trace(
-                    turn, partial=self._captured_part_of(turn), last=index == len(turns) - 1
+                    turn, partial=self._captured_part_of(turn), last=index in newest
                 )
                 entries.extend(turn_entries)
                 subject_prompts.extend(turn_subjects)
@@ -671,12 +688,16 @@ class CommitEngine:
         # The harness version these turns ran under. Newest-first like the model and effort:
         # a CLI that updated itself mid-span produced the later turns, and that is the version
         # the commit describes.
+        # What describes the conversation is read off its own turns; a sub-agent the user talked to
+        # directly has its own model, effort and transcript, and speaks for the commit only when
+        # the commit holds nothing else.
+        own_turns = [turn for turn in turns if not getattr(turn, "agent_id", "")] or turns
         backend_version = next(
-            (turn.backend_version for turn in reversed(turns) if getattr(turn, "backend_version", None)),
+            (turn.backend_version for turn in reversed(own_turns) if getattr(turn, "backend_version", None)),
             None,
         )
         reasoning_effort = next(
-            (turn.reasoning_effort for turn in reversed(turns) if getattr(turn, "reasoning_effort", None)),
+            (turn.reasoning_effort for turn in reversed(own_turns) if getattr(turn, "reasoning_effort", None)),
             None,
         )
         # Anchor into the backend conversation: the message id of the last turn this
@@ -684,9 +705,15 @@ class CommitEngine:
         # kept or shared) transcript. The last turn with a recorded assistant message
         # id wins; None when the backend exposes none.
         conversation_anchor = next(
-            (turn.assistant_message_id for turn in reversed(turns) if getattr(turn, "assistant_message_id", None)),
+            (turn.assistant_message_id for turn in reversed(own_turns) if getattr(turn, "assistant_message_id", None)),
             None,
         )
+        anchors = {
+            turn.agent_id: turn.assistant_message_id
+            for turn in turns
+            if getattr(turn, "agent_id", "") and turn.assistant_message_id
+        }
+        direct_anchors = [anchor for anchor in anchors.values() if anchor != conversation_anchor]
         # Capabilities beyond the backend's built-ins that these turns used — MCP servers/tools,
         # skills, sub-agents. Unioned across the span (each is a set of things that were in play,
         # not a "latest wins" setting), in first-seen order so identical spans render identically.
@@ -746,6 +773,7 @@ class CommitEngine:
             backend_version=backend_version,
             reasoning_effort=reasoning_effort,
             conversation_anchor=conversation_anchor,
+            direct_anchors=direct_anchors,
             token_usage=self.state.pending_token_usage(),
             trace_max_age_hours=self.state.trace_max_age_hours,
             session_name=session_name,
@@ -814,13 +842,7 @@ class CommitEngine:
     def _captured_part_of(self, turn: SessionTurn) -> dict | None:
         """The record a previous commit left of *turn* when it captured the turn mid-flight, or
         None. Read BEFORE the turn's usage is added, which clears it."""
-        record = self.state.partial_turn_usage(self.state.backend_session_id)
-        if not record or record.get("user_id") != turn.user_message_id:
-            return None
-        session = record.get("session_id")
-        if session and self.state.backend_session_id and session != self.state.backend_session_id:
-            return None
-        return record
+        return _capture_of(self.state, turn, self.state.backend_session_id)
 
     def _turn_trace(
         self, turn: SessionTurn, *, partial: dict | None = None, last: bool = False
@@ -860,6 +882,11 @@ class CommitEngine:
             else:
                 subjects.append(turn.user_prompt)
                 entries.append(("user", turn.user_prompt, True, at))
+        # Right after each of the user's messages to a sub-agent: nothing else in the trace says
+        # who it was sent to, or that the reply below is not the main agent's.
+        name = getattr(turn, "agent_name", "")
+        addressed = [(TRACE_NOTE_ROLE, DIRECT_TALK_NOTE.format(name=name), False, at)] if name else []
+        entries.extend(addressed)
         # A mid-turn queued message gets its own ## User heading (sent after the agent already
         # responded), rather than being merged into the base prompt. Its own heading, but NOT a
         # new turn (see append_trace(starts_turn)), carrying when it was SENT. One the capture
@@ -871,6 +898,7 @@ class CommitEngine:
                 continue
             subjects.append(followup)
             entries.append(("user", followup, False, sent or at))
+            entries.extend(addressed)
         messages = self._agent_messages_for(turn)
         if partial is not None:
             already = {" ".join(m.split()) for m in partial.get("messages") or []}
@@ -1065,6 +1093,19 @@ class CommitEngine:
             marked_at=self.state.backend_message_marked_at_for(self.state.backend_session_id),
         )
 
+        # What the user said DIRECTLY to this conversation's sub-agents since it was last recorded.
+        # Each sub-agent's thread moves on its own, so each has its own watermark, keyed on its id
+        # exactly as a conversation's is.
+        direct = direct_turns_after(
+            exported_session,
+            lambda agent_id: (
+                self.state.backend_message_id_for(agent_id),
+                self.state.backend_message_marked_at_for(agent_id),
+            ),
+            main_mark=last_message_id,
+            main_marked_at=self.state.backend_message_marked_at_for(self.state.backend_session_id),
+        )
+
         # Turns the user had switched tracking OFF for (`agitrack stop`, resumed later) are not
         # ours to record. The watermark alone cannot express that: it is persistent by design, so
         # everything after it looks committable however long aGiTrack was down, and a conversation
@@ -1079,6 +1120,10 @@ class CommitEngine:
                 f"session_id={new_session_id}"
             )
             self._skip_untracked_turns(untracked_turns)
+        if direct:
+            untracked_direct, direct = tracking_gap.split_untracked_turns(direct, self._tracking_floor())
+            for index in _last_of_each_thread(untracked_direct):
+                self._skip_untracked_turns([untracked_direct[index]])
 
         # Tell the driver whether the agent is MID-TURN right now, so a commit the agent makes
         # ITSELF before its turn ends still gets attributed (see `build_in_flight_trailer`) —
@@ -1089,6 +1134,12 @@ class CommitEngine:
         # turn running) would then outlive that turn and hold the background auto-fold back.
         if note_in_flight_fn is not None:
             running = all_turns[-1] if all_turns and not turn_is_finished(all_turns[-1]) else None
+            if running is None:
+                # A sub-agent answering the user edits, and may commit, just the same.
+                answering = set(getattr(exported_session, "live_subagent_ids", []) or [])
+                running = next(
+                    (t for t in reversed(direct) if t.agent_id in answering and not turn_is_finished(t)), None
+                )
             facts = None
             if running is not None:
                 try:
@@ -1105,6 +1156,8 @@ class CommitEngine:
                 }
             note_in_flight_fn(facts)
 
+        if turn_filter is not None:
+            direct = [turn for turn in direct if turn_filter(turn)]
         if turn_filter is not None and all_turns:
             kept = [turn for turn in all_turns if turn_filter(turn)]
             if not kept:
@@ -1119,7 +1172,8 @@ class CommitEngine:
                         f"session_id={new_session_id}"
                     )
                     self._skip_untracked_turns(settled)
-                return False, awaited_followups
+                if not direct:
+                    return False, awaited_followups
             if len(kept) != len(all_turns):
                 debug_fn(
                     f"routing: {len(all_turns) - len(kept)} turn(s) belong to other repositories "
@@ -1158,12 +1212,23 @@ class CommitEngine:
         # expires (see SUBAGENT_LIVE_HORIZON_SECONDS) so a sub-agent that died without
         # reporting cannot hold commits forever.
         live_subagents = list(getattr(exported_session, "live_subagent_ids", []) or [])
-        if require_complete and all_turns and live_subagents:
+        if require_complete and (all_turns or direct) and live_subagents:
             debug_fn(
                 f"deferring agent commit: {len(live_subagents)} async sub-agent(s) still running "
                 f"session_id={new_session_id}"
             )
             return None, awaited
+
+        if not at_commit:
+            # An exchange still being answered waits for its answer, like the main conversation's
+            # last turn below, but on its own: it holds nothing else back (a sub-agent really at
+            # work on one is in `live_subagent_ids`, above). An exit captures what was said so far.
+            newest = _last_of_each_thread(direct)
+            direct = [
+                turn
+                for index, turn in enumerate(direct)
+                if index not in newest or turn_is_finished(turn) or (not require_complete and turn.final_response)
+            ]
 
         # ENFORCED: a commit's trace never ends with an unanswered user message. A
         # trailing turn with no final response (the user's next prompt caught by a
@@ -1174,13 +1239,15 @@ class CommitEngine:
         # Exception: a SOLE final-less turn under a force commit (require_complete=False,
         # the exit finalize) is kept, so exit still captures in-flight work; turns_after
         # re-exports it if the conversation later continues.
-        while not at_commit and len(all_turns) > 1 and not all_turns[-1].final_response:
+        while not at_commit and all_turns and len(all_turns) + len(direct) > 1 and not all_turns[-1].final_response:
             dropped = all_turns.pop()
             debug_fn(
                 f"trimming unanswered trailing turn from commit "
                 f"user_id={dropped.user_message_id} session_id={new_session_id}"
             )
 
+        main_turns = all_turns
+        all_turns = merge_direct_turns(main_turns, direct)
         complete_turns = [t for t in all_turns if t.final_response]
         # Intermediate background-monitor ticks: a Monitor streaming events from a
         # still-running job wakes the agent for each event, and every wake becomes its own
@@ -1196,7 +1263,7 @@ class CommitEngine:
                 f"session_id={new_session_id}"
             )
             return None, awaited
-        last_turn = all_turns[-1] if all_turns else None
+        last_turn = main_turns[-1] if main_turns else (all_turns[-1] if all_turns else None)
         if not complete_turns:
             # A user-cancelled turn (Esc) that produced no committable response
             # would normally leave the agent's partial edits sitting uncommitted in
@@ -1207,7 +1274,8 @@ class CommitEngine:
                 on_cancelled_fn is not None
                 and last_turn is not None
                 and getattr(last_turn, "interrupted", False)
-                and on_cancelled_fn(all_turns)
+                and main_turns
+                and on_cancelled_fn(main_turns)
             ):
                 self.state.set_backend_message_id(
                     self.state.backend_session_id,
@@ -1254,78 +1322,85 @@ class CommitEngine:
             prompt_untracked=prompt_untracked,
         )
         if committed:
-            # Advance the watermark for THIS conversation so the next parse cycle only
-            # exports its new turns — keyed per conversation so a later switch back to a
-            # different conversation reads its own mark, never this one's. Prefer the last turn
-            # that actually carried a response; fall back to the last turn for a no-text
-            # finished turn. Which of the turn's two ids anchors the mark is decided below.
-            watermark = complete_turns[-1] if complete_turns else last_turn
-            if at_commit and last_turn is not None:
-                # A commit-time capture recorded EVERY turn, the running one included, so the
-                # mark goes on that turn — anchored on its user id below, with its tokens so far
-                # remembered — or the next commit would record it again in full.
-                watermark = last_turn
-            # A turn captured MID-FLIGHT is anchored on its USER id — never on whatever
-            # assistant id it happens to carry at this instant. A backend mints a NEW message
-            # id for each assistant response within a turn, so the id a force capture (the
-            # exit/stop finalize, `require_complete=False`) reads is TRANSIENT: when the turn
-            # continues, its `assistant_message_id` becomes a later one, the stored mark then
-            # matches no turn boundary, and turns_after's marked_at fallback drops the turn
-            # for having STARTED before the mark. What survives is then only the PARTIAL
-            # snapshot the capture took: everything the turn did afterwards — its real final
-            # response, its remaining tokens — is recorded nowhere, and its later edits reach
-            # history only as unattributed diff in whatever commit next sweeps the tree. (The
-            # prompt itself does survive, in that partial record; the watermark only advances
-            # when the capture actually committed. Losing the prompt outright is the SEPARATE
-            # inherited-watermark bug, see AgitrackState.backend_message_id_for.) The user id
-            # is stable for the turn's whole life and is exactly what turns_after re-exports
-            # INCLUSIVELY once the turn finishes.
-            #
-            # This used to key off `not watermark.assistant_message_id`, which caught only a
-            # turn captured before it had said ANYTHING — every mid-flight turn that had
-            # already spoken (the common case; a daemon restart mid-turn) fell through to the
-            # transient id. Easy to hit: `uv run` reinstalls the editable package, the tracker
-            # reads that as "aGiTrack updated on disk" and restarts. Reproduced by replaying a
-            # real transcript truncated at 25/50/75% through a turn — the turn vanished from
-            # every later commit each time (2026-08-15).
-            # An INTERRUPTED turn is finished, not mid-flight: anchoring it on its user id would
-            # re-export it inclusively on the next parse (see turns_after) and commit its trace a
-            # second time. Only a turn that can still grow needs the user-id anchor.
-            anchor_on_user = (
-                watermark is not None
-                and bool(watermark.user_message_id)
-                and (not watermark.assistant_message_id or not turn_is_finished(watermark))
-            )
-            if watermark is None:
-                mark_id = None
-            elif anchor_on_user:
-                mark_id = watermark.user_message_id
-            else:
-                mark_id = watermark.assistant_message_id or watermark.user_message_id
-            if watermark is not None and mark_id:
-                self.state.set_backend_message_id(
-                    self.state.backend_session_id,
-                    mark_id,
-                    marked_at=(watermark.ended_at or watermark.started_at or time.time()),
-                )
-            if watermark is not None and anchor_on_user:
-                # Force-captured mid-turn: the next parse re-exports this turn INCLUSIVELY
-                # once it finishes. Remember the usage counted SO FAR (cumulative, so a
-                # second force-capture of the same still-running turn updates it) and
-                # _add_turn_usage adds only the delta on the re-commit.
-                self.state.set_partial_turn_usage(
-                    self.state.backend_session_id,
-                    watermark.user_message_id,
-                    watermark.tokens.to_dict(),
-                    messages=list(watermark.agent_messages or [])
-                    + ([watermark.final_response] if watermark.final_response else []),
-                    followups=len(_followups_with_times(watermark)),
-                )
+            threads: dict[str, list[SessionTurn]] = {}
+            for turn in all_turns:
+                threads.setdefault(getattr(turn, "agent_id", ""), []).append(turn)
+            for thread_turns in threads.values():
+                self._advance_watermark(thread_turns, at_commit=at_commit)
             debug_fn(
                 f"agent commit created session_id={self.state.backend_session_id} "
                 f"assistant_id={self.state.last_backend_message_id}"
             )
         return committed, awaited
+
+    def _advance_watermark(self, turns: list[SessionTurn], *, at_commit: bool) -> None:
+        """Move the watermark of the thread *turns* belong to past what a commit just recorded, so
+        the next parse cycle only exports its new turns. Keyed per thread: a later switch back to
+        a different conversation, or the next message to a sub-agent the user talks to directly,
+        reads its own mark, never this one's."""
+        thread = _thread_of(turns[-1], self.state.backend_session_id)
+        # Prefer the last turn that actually carried a response; fall back to the last turn for
+        # a no-text finished turn. Which of the turn's two ids anchors the mark is decided below.
+        last_turn = turns[-1]
+        watermark = next((t for t in reversed(turns) if t.final_response), last_turn)
+        if at_commit:
+            # A commit-time capture recorded EVERY turn, the running one included, so the
+            # mark goes on that turn — anchored on its user id below, with its tokens so far
+            # remembered — or the next commit would record it again in full.
+            watermark = last_turn
+        # A turn captured MID-FLIGHT is anchored on its USER id — never on whatever
+        # assistant id it happens to carry at this instant. A backend mints a NEW message
+        # id for each assistant response within a turn, so the id a force capture (the
+        # exit/stop finalize, `require_complete=False`) reads is TRANSIENT: when the turn
+        # continues, its `assistant_message_id` becomes a later one, the stored mark then
+        # matches no turn boundary, and turns_after's marked_at fallback drops the turn
+        # for having STARTED before the mark. What survives is then only the PARTIAL
+        # snapshot the capture took: everything the turn did afterwards — its real final
+        # response, its remaining tokens — is recorded nowhere, and its later edits reach
+        # history only as unattributed diff in whatever commit next sweeps the tree. (The
+        # prompt itself does survive, in that partial record; the watermark only advances
+        # when the capture actually committed. Losing the prompt outright is the SEPARATE
+        # inherited-watermark bug, see AgitrackState.backend_message_id_for.) The user id
+        # is stable for the turn's whole life and is exactly what turns_after re-exports
+        # INCLUSIVELY once the turn finishes.
+        #
+        # This used to key off `not watermark.assistant_message_id`, which caught only a
+        # turn captured before it had said ANYTHING — every mid-flight turn that had
+        # already spoken (the common case; a daemon restart mid-turn) fell through to the
+        # transient id. Easy to hit: `uv run` reinstalls the editable package, the tracker
+        # reads that as "aGiTrack updated on disk" and restarts. Reproduced by replaying a
+        # real transcript truncated at 25/50/75% through a turn — the turn vanished from
+        # every later commit each time (2026-08-15).
+        # An INTERRUPTED turn is finished, not mid-flight: anchoring it on its user id would
+        # re-export it inclusively on the next parse (see turns_after) and commit its trace a
+        # second time. Only a turn that can still grow needs the user-id anchor.
+        anchor_on_user = bool(watermark.user_message_id) and (
+            not watermark.assistant_message_id or not turn_is_finished(watermark)
+        )
+        if anchor_on_user:
+            mark_id = watermark.user_message_id
+        else:
+            mark_id = watermark.assistant_message_id or watermark.user_message_id
+        if mark_id:
+            self.state.set_backend_message_id(
+                thread,
+                mark_id,
+                marked_at=(watermark.ended_at or watermark.started_at or time.time()),
+                followed=not getattr(watermark, "agent_id", ""),
+            )
+        if anchor_on_user:
+            # Force-captured mid-turn: the next parse re-exports this turn INCLUSIVELY
+            # once it finishes. Remember the usage counted SO FAR (cumulative, so a
+            # second force-capture of the same still-running turn updates it) and
+            # _add_turn_usage adds only the delta on the re-commit.
+            self.state.set_partial_turn_usage(
+                thread,
+                watermark.user_message_id,
+                watermark.tokens.to_dict(),
+                messages=list(watermark.agent_messages or [])
+                + ([watermark.final_response] if watermark.final_response else []),
+                followups=len(_followups_with_times(watermark)),
+            )
 
     # ------------------------------------------------------------------
     # Parse-worker launcher (extracted from _start_agent_parse)
@@ -1460,11 +1535,10 @@ class CommitEngine:
         from agitrack.backends.base import TokenUsage
 
         usage = turn.tokens
-        recorded = self.state.partial_turn_usage(self.state.backend_session_id)
+        thread = _thread_of(turn, self.state.backend_session_id)
+        recorded = self.state.partial_turn_usage(thread)
         is_partial_continuation = (
-            recorded
-            and recorded.get("user_id") == turn.user_message_id
-            and recorded.get("session_id") == self.state.backend_session_id
+            recorded and recorded.get("user_id") == turn.user_message_id and recorded.get("session_id") == thread
         )
         # Second, independent guard against re-counting: a turn that ENDED at or before
         # the committed frontier (the watermark's recorded time) was already accounted
@@ -1472,7 +1546,7 @@ class CommitEngine:
         # force-captured turn finishing later, ends AFTER the frontier and is handled
         # by the partial-delta below.
         if not is_partial_continuation:
-            marked_at = self.state.backend_message_marked_at_for(self.state.backend_session_id)
+            marked_at = self.state.backend_message_marked_at_for(thread)
             turn_end = turn.ended_at or turn.started_at
             if marked_at and turn_end and turn_end <= marked_at:
                 return
@@ -1486,7 +1560,7 @@ class CommitEngine:
             )
             delta.context = usage.context
             usage = delta
-            self.state.clear_partial_turn_usage(self.state.backend_session_id)
+            self.state.clear_partial_turn_usage(thread)
         self.state.add_token_usage(usage)
 
     def record_user_prompt(self, prompt_text: str) -> None:
@@ -1590,6 +1664,9 @@ class CommitEngine:
             self.state.model = session.model
         complete = [t for t in session.turns if t.assistant_message_id]
         self.state.last_backend_message_id = complete[-1].assistant_message_id if complete else None
+        # What was already said to its sub-agents is as much history as its turns are.
+        for turn in getattr(session, "direct_turns", []):
+            self._skip_untracked_turns([turn])
         self.state.clear_trace()
 
 

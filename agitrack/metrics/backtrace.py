@@ -29,7 +29,13 @@ from typing import Callable
 
 from agitrack import paths
 from agitrack.commits import METADATA_HEADER
-from agitrack.commits.message import _mask_secrets, _token_metadata_lines, render_interaction_trace
+from agitrack.commits.message import (
+    DIRECT_TALK_NOTE,
+    TRACE_NOTE_ROLE,
+    _mask_secrets,
+    _token_metadata_lines,
+    render_interaction_trace,
+)
 from agitrack.git import GitRepo
 from agitrack.metrics.collect import CommitStat, Dashboard, _abbreviate_home, _display_repo, login_labels
 from agitrack.metrics.routing import Response
@@ -782,12 +788,14 @@ def _session_to_stats(
         if not has_content:
             continue
         answered = bool(turn.final_response.strip() or turn.agent_messages or edits or _has_usage(turn.tokens))
+        if not answered and turn.agent_id:
+            continue  # a sub-agent's thread, not this conversation's: no later turn here answers it
         if not answered:
             # Nothing came back for this prompt: hold it for the turn that does answer.
             if turn.user_prompt.strip():
                 carried.append(turn.user_prompt.strip())
             continue
-        if carried:
+        if carried and not turn.agent_id:
             # The unanswered prompts belong to this turn's exchange, oldest first.
             turn = replace(turn, user_prompt="\n\n".join([*carried, turn.user_prompt.strip()]).strip())
             carried = []
@@ -830,7 +838,14 @@ def _session_to_stats(
                 message=_message(source, session_id, turn),
             )
         )
-        turn_refs.append({"sha": sha, "assistant_id": turn.assistant_message_id or "", "index": index})
+        turn_refs.append(
+            {
+                "sha": sha,
+                "assistant_id": turn.assistant_message_id or "",
+                "index": index,
+                "agent_id": turn.agent_id,
+            }
+        )
     return stats, diffs, file_edits, session_changed, turn_refs, last_message_id
 
 
@@ -920,6 +935,22 @@ def _tokens_dict(turn: SessionTurn) -> dict[str, int]:
     return tokens
 
 
+def turn_trace(turn) -> list[dict]:
+    """A reconstructed turn's interaction trace entries, as a live commit writes them. Also used
+    by ``--backtrace commit``."""
+    # Who a message was sent to, when it was not the main agent (as commit_engine._turn_trace).
+    note = {"role": TRACE_NOTE_ROLE, "content": DIRECT_TALK_NOTE.format(name=turn.agent_name), "starts_turn": False}
+    trace: list[dict] = []
+    for message in (turn.user_prompt, *turn.queued_followups):
+        if message.strip():
+            trace.append({"role": "user", "content": message})
+            if turn.agent_name:
+                trace.append(note)
+    if turn.final_response.strip():
+        trace.append({"role": "agent", "content": turn.final_response})
+    return trace
+
+
 def _message(source: _Source, session_id: str, turn: SessionTurn) -> str:
     """The turn's detail-view text: the subject, a ``# Interaction Trace`` of the user↔agent
     conversation (rendered exactly as an aGiTrack commit renders its trace — secret masking,
@@ -933,14 +964,7 @@ def _message(source: _Source, session_id: str, turn: SessionTurn) -> str:
     # the user prompt, each mid-turn queued follow-up as its own ## User, and ONLY the agent's
     # FINAL response as the ## Agent block. Intermediate agent chatter, internal thinking, tool
     # calls and results are never in a commit, so they must not appear here either.
-    trace: list[dict] = []
-    if turn.user_prompt.strip():
-        trace.append({"role": "user", "content": turn.user_prompt})
-    for followup in turn.queued_followups:
-        if followup.strip():
-            trace.append({"role": "user", "content": followup})
-    if turn.final_response.strip():
-        trace.append({"role": "agent", "content": turn.final_response})
+    trace = turn_trace(turn)
     # No `repo_root`, so other projects' names are NOT redacted here — deliberately. This body is
     # the backtrace DASHBOARD's view of a reconstructed turn: local text, built from local
     # transcripts, rendered into a page on localhost and written to no commit. Redaction exists to
@@ -1520,7 +1544,7 @@ def _process_source(directory: Path, source: _Source) -> dict:
     if exported is None:
         return _empty_entry(source)
     bases = _relativize_bases(directory, source.base_dir)
-    all_turns = exported.turns
+    all_turns = exported.all_turns()  # what was said straight to a sub-agent included
 
     stats, diffs, file_edits, changed, turn_refs, last_id = _session_to_stats(
         source,
@@ -1630,12 +1654,13 @@ def _mark_tracked(
         refs = entry.get("turn_refs") or []
         if not session_anchors or not refs:
             continue
-        anchored_indices = [int(ref["index"]) for ref in refs if ref.get("assistant_id") in session_anchors]
-        if not anchored_indices:
-            continue
-        cutoff = max(anchored_indices)  # every turn at/before the latest committed anchor is tracked
+        # Per thread: every turn at/before the latest committed anchor of the same thread is tracked.
+        cutoffs: dict[str, int] = {}
         for ref in refs:
-            if int(ref["index"]) <= cutoff:
+            if ref.get("assistant_id") in session_anchors:
+                cutoffs[str(ref.get("agent_id") or "")] = int(ref["index"])
+        for ref in refs:
+            if int(ref["index"]) <= cutoffs.get(str(ref.get("agent_id") or ""), -1):
                 tracked_shas.add(str(ref["sha"]))
                 turn_key = _turn_key(str(entry.get("backend") or backend), str(ref.get("assistant_id") or ""))
                 if turn_key:
@@ -1661,13 +1686,16 @@ def _committed_anchors(directory: Path) -> dict[str, set[str]]:
     body = repo._run(["git", "log", "--format=%B%x00", "HEAD", "--"], check=False).stdout
     for chunk in body.split("\x00"):
         session_id = anchor = None
+        direct: list[str] = []
         for line in chunk.splitlines():
             if line.startswith("backend_session_id:"):
                 session_id = line.split(":", 1)[1].strip()
             elif line.startswith("conversation_anchor:"):
                 anchor = line.split(":", 1)[1].strip()
+            elif line.startswith("direct_anchors:"):
+                direct = line.split(":", 1)[1].split()
         if session_id and anchor:
-            out.setdefault(session_id, set()).add(anchor)
+            out.setdefault(session_id, set()).update([anchor, *direct])
     return out
 
 

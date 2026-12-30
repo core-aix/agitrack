@@ -27,9 +27,20 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
+from typing import NamedTuple
 from datetime import datetime, timedelta, timezone
 
 from agitrack.commits import METADATA_HEADER
+from agitrack.commits.message import (
+    CONTINUED_OPENING,
+    DIRECT_TALK_OPENING,
+    ENDED_OPENING,
+    EVENT_OPENING,
+    STILL_RUNNING_OPENING,
+    TRACE_NOTE_OPENINGS,
+    direct_talk_name,
+    split_trace_notes,
+)
 from agitrack.git import GitRepo
 from agitrack.metrics import pricing
 from agitrack.metrics.collect import (
@@ -935,9 +946,10 @@ def _timeline_turns(stat: CommitStat, path: tuple[int, ...] = (), engine: Engine
     if not parts:
         if path and any(engine) and not _part_matches_engine(stat, *engine):
             return []
-        found = _trace_user_sections(stat.message)
-        if not found:
+        said = _user_messages(stat.message)
+        if not said:
             return []
+        found = [(ordinal, text) for ordinal, text, _ in said]
         at = _iso_epoch(stat.started_at)
         turn: dict = {
             "at": at,
@@ -947,6 +959,9 @@ def _timeline_turns(stat: CommitStat, path: tuple[int, ...] = (), engine: Engine
             "backend": stat.backend,
             "model": stat.model,
         }
+        agents = {str(ordinal): agent for ordinal, _, agent in said if agent}
+        if agents:
+            turn["agents"] = agents  # the sub-agent a message was sent to, by its section
         sent = _user_message_times(stat)
         if any(sent):
             # When each message was SENT, where the commit records it (`user_message_times`, one
@@ -969,44 +984,31 @@ def _user_message_times(stat: CommitStat) -> list[float | None]:
 def _trace_user_sections(message: str) -> list[tuple[int, str]]:
     """Every non-empty ``## User`` section of a message's interaction trace, its text kept as
     written, with its ordinal among ALL the trace's ``## User`` sections (empty ones counted),
-    so the page can find the same section in the rendered message. Fence-aware like
-    :func:`_trace_sections`, so a heading QUOTED in a code block is not a role."""
-    messages: list[list[str]] = []
-    in_trace = in_fence = in_user = False
-    for line in (message or "").splitlines():
-        stripped = line.strip()
-        if stripped.startswith(("```", "~~~")):
-            in_fence = not in_fence
-        elif not in_fence and line.startswith("# "):
-            in_trace = stripped == "# Interaction Trace"
-            in_user = False
-            continue
-        elif not in_fence and in_trace and line.startswith("## "):
-            in_user = stripped == "## User"
-            if in_user:
-                messages.append([])
-            continue
-        if in_trace and in_user:
-            messages[-1].append(line)
-    found = ((k, _strip_running_note("\n".join(lines)).strip()) for k, lines in enumerate(messages))
-    return [(k, text) for k, text in found if text]
+    so the page can find the same section in the rendered message."""
+    return [(ordinal, text) for ordinal, text, _ in _user_messages(message)]
 
 
-# The note a commit made while its turn was still running ends the trace with. It follows the last
-# message with no heading of its own, so a plain reading takes it as part of that message (the
-# timeline showed it as the user's words); and it is what says the reply comes in a later commit.
-_STILL_RUNNING_NOTE = "This turn was still running when this commit was made"
-_CONTINUED_NOTE = "Continued from the interaction recorded in the previous commit"
+def _user_messages(message: str) -> list[tuple[int, str, str]]:
+    """:func:`_trace_user_sections`, each with the sub-agent the message was sent to directly
+    ("" for one sent to the main agent)."""
+    sections = [lines for role, lines in _trace_roles(message)[1] if role == "User"]
+    found = [(ordinal, *_said(lines)) for ordinal, lines in enumerate(sections)]
+    return [(ordinal, text, agent) for ordinal, text, agent in found if text]
 
 
-def _strip_running_note(text: str) -> str:
-    """*text* without a trailing "this turn was still running" note (a blockquote)."""
-    lines = text.rstrip().splitlines()
-    end = len(lines)
-    while end and lines[end - 1].lstrip().startswith(">"):
-        end -= 1
-    quote = " ".join(line.lstrip()[1:].strip() for line in lines[end:])
-    return "\n".join(lines[:end]) if quote.startswith(_STILL_RUNNING_NOTE) else text
+def _said(lines: list[str]) -> tuple[str, str]:
+    """What a ``## User`` section says, without the notes aGiTrack ends it with (they follow the
+    message with no heading of their own, so a plain reading takes them as the user's words), and
+    the sub-agent it was sent to directly, "" for the main agent."""
+    text, notes = split_trace_notes("\n".join(lines))
+    return text.strip(), direct_talk_name(notes)
+
+
+def _replied(lines: list[str]) -> tuple[str, list[str]]:
+    """What an ``## Agent`` section says, and the notes that end it. The notes that explain the
+    reply itself stay in it; the ones about how the record was split do not."""
+    text, notes = split_trace_notes("\n".join(lines), keep=(EVENT_OPENING, ENDED_OPENING))
+    return text.strip(), notes
 
 
 def _trace_roles(message: str) -> tuple[list[str], list[tuple[str, list[str]]]]:
@@ -1032,21 +1034,35 @@ def _trace_roles(message: str) -> tuple[list[str], list[tuple[str, list[str]]]]:
 
 def _reply_after(sections: list[tuple[str, list[str]]], start: int) -> tuple[str, bool]:
     """The agent's reply to the user section at index *start* (borrowing the next reply when
-    messages were sent back to back, as the page does), and whether the record stops with the
-    turn still running, its reply to come in a later commit."""
+    messages were sent to the same agent back to back, as the page does), and whether the record
+    stops with that turn still running, its reply to come in a later commit."""
     replies: list[str] = []
-    for role, lines in sections[start + 1 :]:
+    agent = _said(sections[start][1])[1] if start < len(sections) else ""
+    end = min(start, len(sections) - 1)
+    for k in range(start + 1, len(sections)):
+        role, lines = sections[k]
         if role == "User":
-            if replies:
+            if replies or _said(lines)[1] != agent:
                 break
-            continue
-        if role == "Agent":
-            text = _strip_running_note("\n".join(lines)).strip()
+        elif role == "Agent":
+            text, notes = _replied(lines)
             if text:
                 replies.append(text)
-    tail = "\n".join(sections[-1][1]) if sections else ""
-    running = _STILL_RUNNING_NOTE in " ".join(tail.replace(">", " ").split())
-    return "\n\n".join(replies), running
+            if _reply_ends(notes, agent):
+                end = k
+                break
+        end = k
+    notes = split_trace_notes("\n".join(sections[end][1]))[1] if sections else []
+    return "\n\n".join(replies), any(note.startswith(STILL_RUNNING_OPENING) for note in notes)
+
+
+def _reply_ends(notes: list[str], agent: str) -> bool:
+    """Whether what follows an agent section ending in *notes* is no longer *agent*'s reply: the
+    rest of a turn captured earlier, or another agent woken by a background event (the main agent,
+    by the news that a sub-agent replied to the user)."""
+    if any(note.startswith(CONTINUED_OPENING) for note in notes):
+        return True
+    return any(note.startswith(EVENT_OPENING) for note in notes) and direct_talk_name(notes) != agent
 
 
 def _part_at(stat: CommitStat, path: list[int]) -> CommitStat | None:
@@ -1063,24 +1079,44 @@ def _part_at(stat: CommitStat, path: list[int]) -> CommitStat | None:
     return node
 
 
-# What one record's trace says about how it ends, by message text (a record's message never
-# changes, and every timeline page asks this of the whole history): whether it CONTINUES a turn
-# an earlier commit captured mid-flight (it opens with the "continued" note), whether it STOPS
-# mid-turn (it ends with the "still running" note), and which of its messages are follow-ups
-# sent while that last turn ran that it never answers (ordinals among its ``## User`` sections).
-_RECORD_FACTS: dict[str, tuple[bool, bool, tuple[int, ...]]] = {}
+class _Facts(NamedTuple):
+    """What one record's trace says about how it begins and ends. A thread is the sub-agent the
+    user was talking to directly, "" for the main conversation."""
+
+    # The threads whose turn, captured mid-flight by an earlier commit, this record CONTINUES (it
+    # carries the "continued" note), and the section the rest of it follows (-1: none before it).
+    continued: dict[str, int]
+    running: bool  # it STOPS mid-turn (it ends with the "still running" note)
+    # Which of its messages are follow-ups sent while that last turn ran that it never answers
+    # (ordinals among its ``## User`` sections), and that turn's thread.
+    late: tuple[int, ...]
+    late_agent: str
+    threads: frozenset[str]  # every thread it holds anything of
 
 
-def _record_facts(message: str) -> tuple[bool, bool, tuple[int, ...]]:
+# By message text: a record's message never changes, and every timeline page asks this of the
+# whole history.
+_RECORD_FACTS: dict[str, _Facts] = {}
+
+
+def _record_facts(message: str) -> _Facts:
     found = _RECORD_FACTS.get(message)
     if found is not None:
         return found
     if len(_RECORD_FACTS) > 50_000:
         _RECORD_FACTS.clear()
     lead, sections = _trace_roles(message)
-    continued = _CONTINUED_NOTE in " ".join(" ".join(lead).replace(">", " ").split())
+    continued: dict[str, int] = {}
+    threads = {_said(lines)[1] for role, lines in sections if role == "User"}
+    for k, lines in enumerate([lead, *(lines for _, lines in sections)]):
+        notes = split_trace_notes("\n".join(lines))[1]
+        if any(note.startswith(CONTINUED_OPENING) for note in notes):
+            continued.setdefault(direct_talk_name(notes), k - 1)
+        if any(note.startswith((CONTINUED_OPENING, EVENT_OPENING)) for note in notes):
+            threads.add(direct_talk_name(notes))
     _, running = _reply_after(sections, len(sections))
     late: list[int] = []
+    late_agent = ""
     if running:
         # The turn that was still running is the last run of messages and the agent's words
         # after it (a turn is written as its prompt, the follow-ups sent while it ran, then what
@@ -1092,13 +1128,15 @@ def _record_facts(message: str) -> tuple[bool, bool, tuple[int, ...]]:
         last = len(sections)
         while last and sections[last - 1][0] != "User":
             last -= 1
+        if last:
+            late_agent = _said(sections[last - 1][1])[1]
         first = last
-        while first and sections[first - 1][0] == "User":
+        while first and sections[first - 1][0] == "User" and _said(sections[first - 1][1])[1] == late_agent:
             first -= 1
         ordinals = [k for k, (role, _) in enumerate(sections) if role == "User"]
-        run = [ordinals.index(k) for k in range(first, last) if _strip_running_note("\n".join(sections[k][1])).strip()]
-        late = run if (continued and first == 0) else run[1:]
-    found = _RECORD_FACTS[message] = (continued, running, tuple(late))
+        run = [ordinals.index(k) for k in range(first, last) if _said(sections[k][1])[0]]
+        late = run if continued.get(late_agent) == first - 1 else run[1:]
+    found = _RECORD_FACTS[message] = _Facts(continued, running, tuple(late), late_agent, frozenset(threads))
     return found
 
 
@@ -1121,18 +1159,20 @@ class _ReplyIndex:
                 self.records.append(record)
                 self.holder.append(stat)
         self.position = {id(record): k for k, record in enumerate(self.records)}
-        self.continuations: dict[str, list[int]] = {}
-        self.carrying: dict[tuple[str, str], list[int]] = {}
+        # Both per thread of the conversation: what the user said to a sub-agent directly is
+        # answered by that sub-agent, never by the main agent's next record.
+        self.continuations: dict[tuple[str, str], list[int]] = {}
+        self.carrying: dict[tuple[str, str, str], list[int]] = {}
         self.by_session: dict[str, list[int]] = {}
         for k, record in enumerate(self.records):
             session = _session_of(record)
             if not session:
                 continue
             self.by_session.setdefault(session, []).append(k)
-            if _record_facts(record.message)[0]:
-                self.continuations.setdefault(session, []).append(k)
-            for _, text in _trace_user_sections(record.message):
-                self.carrying.setdefault((session, " ".join(text.split())), []).append(k)
+            for agent in _record_facts(record.message).continued:
+                self.continuations.setdefault((session, agent), []).append(k)
+            for _, text, agent in _user_messages(record.message):
+                self.carrying.setdefault((session, agent, " ".join(text.split())), []).append(k)
 
     def next_in_session(self, record: CommitStat) -> CommitStat | None:
         """The next record of *record*'s conversation, if any."""
@@ -1153,31 +1193,26 @@ def _reply_index(stats: list[CommitStat]) -> _ReplyIndex:
     return found
 
 
-def _continued_reply(record: CommitStat) -> str:
+def _continued_reply(record: CommitStat, agent: str = "") -> str:
     """The agent's words in a record that continues a turn: the rest of that turn's reply. The
     record writes the follow-ups sent since the earlier commit first, then what the agent said,
     so the reply is the first run of the agent's words, up to a message after it (a new turn)."""
     _, sections = _trace_roles(record.message)
-    replies: list[str] = []
-    for role, lines in sections:
-        if role == "User" and replies:
-            break
-        if role == "Agent" and (text := _strip_running_note("\n".join(lines)).strip()):
-            replies.append(text)
-    return "\n\n".join(replies)
+    return _reply_after(sections, _record_facts(record.message).continued.get(agent, -1))[0]
 
 
-def _repeated_reply(record: CommitStat, want: str) -> str:
-    """The reply *record* gives to the message *want* (whitespace collapsed), "" if none."""
-    _, sections = _trace_roles(record.message)
+def _find_message(sections: list[tuple[str, list[str]]], want: str, agent: str) -> int:
+    """The section holding the message *want* (whitespace collapsed) sent to *agent*, else -1."""
     for k, (role, lines) in enumerate(sections):
-        if role == "User" and " ".join(_strip_running_note("\n".join(lines)).split()) == want:
-            return _reply_after(sections, k)[0]
-    return ""
+        if role == "User":
+            text, sent_to = _said(lines)
+            if sent_to == agent and " ".join(text.split()) == want:
+                return k
+    return -1
 
 
 def _later_reply(
-    index: _ReplyIndex, record: CommitStat, prompt: str, own: str, running: bool
+    index: _ReplyIndex, record: CommitStat, prompt: str, own: str, running: bool, agent: str = ""
 ) -> tuple[dict, CommitStat, bool] | None:
     """The agent's reply to *prompt* from a LATER record of the same conversation. When its own
     record stopped with the turn still running (or holds no reply): the record of the turn's
@@ -1193,81 +1228,69 @@ def _later_reply(
     if not session or position is None:
         return None
     want = " ".join(prompt.split())
-    repeats = [k for k in index.carrying.get((session, want), []) if k > position]
+    repeats = [k for k in index.carrying.get((session, agent, want), []) if k > position]
     if running or not own:
-        candidates = sorted({*repeats, *(k for k in index.continuations.get(session, []) if k > position)})
+        candidates = sorted({*repeats, *(k for k in index.continuations.get((session, agent), []) if k > position)})
     else:
         candidates = repeats
     mine = " ".join(own.split())
     for k in candidates:
         later = index.records[k]
-        reply = _repeated_reply(later, want) if k in repeats else _continued_reply(later)
+        _, sections = _trace_roles(later.message)
+        start = _find_message(sections, want, agent) if k in repeats else -1
+        reply = _reply_after(sections, start)[0] if k in repeats else _continued_reply(later, agent)
         if not reply or (not running and own and " ".join(reply.split()) == mine):
             continue
         holder = index.holder[k]
-        _, sections = _trace_roles(later.message)
-        start = -1
-        if k in repeats:
-            start = next(
-                (
-                    j
-                    for j, (role, lines) in enumerate(sections)
-                    if role == "User" and " ".join(_strip_running_note("\n".join(lines)).split()) == want
-                ),
-                -1,
-            )
-        return {"text": reply, "short": holder.short, "sha": holder.sha}, later, _reply_is_last(sections, start)
+        return {"text": reply, "short": holder.short, "sha": holder.sha}, later, _reply_is_last(sections, start, agent)
     return None
 
 
-# The note a turn opened by a background event (a task the agent started finishing, a monitor
-# reporting) leads its trace with, in place of a user message.
-_EVENT_NOTE = "The agent was woken here by a background event"
-
-
-def _reply_is_last(sections: list[tuple[str, list[str]]], start: int) -> bool:
+def _reply_is_last(sections: list[tuple[str, list[str]]], start: int, agent: str = "") -> bool:
     """Whether the agent's reply to the user section at *start* (-1: the record's opening words)
     is the last thing in the record: no message follows it. Only then can a LATER record that the
     agent opened itself, woken by a background event, still be part of that reply."""
     replied = False
     for role, lines in sections[start + 1 :]:
-        if role == "User" and replied:
-            return False
-        if role == "Agent" and _strip_running_note("\n".join(lines)).strip():
+        if role == "User" and replied and _said(lines)[1] == agent:
+            return False  # one sent to another agent in between is another thread
+        if role == "Agent" and _replied(lines)[0]:
             replied = True
     return True
 
 
-def _event_replies(index: _ReplyIndex, record: CommitStat) -> list[dict]:
+def _event_replies(index: _ReplyIndex, record: CommitStat, agent: str = "") -> list[dict]:
     """What the agent went on to say, in later records of *record*'s conversation, with no
     message in between: a turn ending "I'll report once CI finishes" is answered for real by the
     turn the finished task wakes the agent for, which is recorded as its own record (opened by a
     background event, not a message), so the reply shown stopped at the promise (seen live). Each
     is ``{"text", "short", "sha"}``, oldest first, up to the next message the user sent."""
     found: list[dict] = []
-    running = _record_facts(record.message)[1]
+    running = _record_facts(record.message).running
     nxt = index.next_in_session(record)
     while nxt is not None and len(found) < 20:
         lead, sections = _trace_roles(nxt.message)
-        continued, nxt_running, _ = _record_facts(nxt.message)
+        facts = _record_facts(nxt.message)
+        if facts.threads and agent not in facts.threads:  # said to, or by, another agent
+            nxt = index.next_in_session(nxt)
+            continue
+        notes = split_trace_notes("\n".join(lead))[1]
         event = (
             bool(sections)
             and sections[0][0] == "Agent"
-            and _EVENT_NOTE in " ".join(" ".join(lead).replace(">", " ").split())
+            and any(note.startswith(EVENT_OPENING) for note in notes)
+            and direct_talk_name(notes) == agent
         )
-        if not (event or (running and continued and sections and sections[0][0] == "Agent")):
+        if not (event or (running and agent in facts.continued and sections and sections[0][0] == "Agent")):
             break
-        if text := _continued_reply(nxt):
+        if text := _continued_reply(nxt, agent):
             holder = index.holder[index.position[id(nxt)]]
             found.append({"text": text, "short": holder.short, "sha": holder.sha, "pending": holder.pending})
-        if not _reply_is_last(sections, -1):
+        if not _reply_is_last(sections, -1, agent):
             break
-        running = nxt_running
+        running = facts.running
         nxt = index.next_in_session(nxt)
     return found
-
-
-_ENDED_NOTE = "The turn ended without a final reply from the agent"
 
 
 def _older_turn_error(record: CommitStat) -> str:
@@ -1276,7 +1299,7 @@ def _older_turn_error(record: CommitStat) -> str:
     reply" note, so the agent's early words ("I'll revise Figure 2 ...") read as the whole reply.
     "" for any other backend, a record that says so itself, or a rollout not on this machine."""
     meta = record.metadata or {}
-    if str(meta.get("backend") or "") != "codex" or _ENDED_NOTE in record.message:
+    if str(meta.get("backend") or "") != "codex" or ENDED_OPENING in record.message:
         return ""
     session, started = _session_of(record), str(meta.get("agent_started_at") or "")
     if not session or not started:
@@ -1310,17 +1333,20 @@ def _with_later_replies(entry: dict, stat: CommitStat, index_fn) -> dict:
             if not 0 <= sec < len(users):
                 continue
             own, running = _reply_after(sections, users[sec])
-            later = _later_reply(index_fn(), record, prompt, own, running)
+            agent = (turn.get("agents") or {}).get(str(sec), "")
+            later = _later_reply(index_fn(), record, prompt, own, running, agent)
             found = later[0] if later else None
             if later:
                 turn.setdefault("later", {})[str(sec)] = found
             # The reply ends where the agent stops for a background task and picks up again in a
             # turn that task wakes it for: that turn's words belong to this reply too.
-            chain_from = (later[1], later[2]) if later else (record, _reply_is_last(sections, users[sec]))
-            if chain_from[1] and (events := _event_replies(index_fn(), chain_from[0])):
+            chain_from = (later[1], later[2]) if later else (record, _reply_is_last(sections, users[sec], agent))
+            if chain_from[1] and (events := _event_replies(index_fn(), chain_from[0], agent)):
                 turn.setdefault("after_event", {})[str(sec)] = events
                 continue
             if found:
+                continue
+            if not running and agent:
                 continue
             if not running:
                 # The record's last turn, ended by the backend before any final reply (an older
@@ -1529,20 +1555,20 @@ def _message_owners(
     order = _history_order(stats, rank)
     leaves = [(index, path, record) for index in order for path, record in _leaves(stats[index])]
     owners: dict[tuple[int, int], int] = {}
-    pending: dict[str, list[tuple[int, tuple[int, ...], tuple[int, ...]]]] = {}
+    pending: dict[tuple[str, str], list[tuple[int, tuple[int, ...], tuple[int, ...]]]] = {}
     for index, path, record in leaves:
         session = _session_of(record)
         if not session:
             continue
-        continued, _, late = _record_facts(record.message)
-        if continued:
-            for src, src_path, ordinals in pending.pop(session, []):
+        facts = _record_facts(record.message)
+        for agent in facts.continued:
+            for src, src_path, ordinals in pending.pop((session, agent), []):
                 if src == index:
                     continue
                 for seq in _seqs_of(stats[src], src_path, ordinals, engine):
                     owners[(src, seq)] = index
-        if late:
-            pending.setdefault(session, []).append((index, path, late))
+        if facts.late:
+            pending.setdefault((session, facts.late_agent), []).append((index, path, facts.late))
     return owners
 
 
@@ -1678,25 +1704,12 @@ def _trace_sections(message: str) -> dict[str, str]:
     code is followed so a ``## User`` QUOTED inside a message is not read as a heading; a
     message's own headings are pushed down two levels when the trace is written, so a line
     starting ``## `` outside a fence is always a role."""
-    sections: dict[str, list[str]] = {"user": [], "agent": [], "trace": []}
-    in_trace = in_fence = False
-    role: str | None = None
-    for line in (message or "").splitlines():
-        stripped = line.strip()
-        if stripped.startswith(("```", "~~~")):
-            in_fence = not in_fence
-        elif not in_fence and line.startswith("# "):
-            in_trace = stripped == "# Interaction Trace"
-            role = None
-            continue
-        elif not in_fence and in_trace and line.startswith("## "):
-            role = {"## User": "user", "## Agent": "agent"}.get(stripped)
-            continue
-        if in_trace:
-            sections["trace"].append(line)
-            if role:
-                sections[role].append(line)
-    return {key: "\n".join(lines) for key, lines in sections.items()}
+    lead, sections = _trace_roles(message)
+    return {
+        "user": "\n".join(_said(lines)[0] for role, lines in sections if role == "User"),
+        "agent": "\n".join("\n".join(lines) for role, lines in sections if role == "Agent"),
+        "trace": "\n".join([*lead, *(line for _, lines in sections for line in lines)]),
+    }
 
 
 def _text_filtered(stats: list[CommitStat], text: str, text_in: str) -> list[CommitStat]:
@@ -2301,6 +2314,7 @@ h2.section::before{content:"# ";color:var(--amber)}
 .tprompt .thead{display:flex;flex-wrap:wrap;gap:2px 10px;align-items:baseline;font-size:11.5px;color:var(--fg-dim);margin-bottom:3px}
 .tprompt .twho{color:var(--ops);letter-spacing:.5px;font-size:11px}
 .tprompt .twho .tid{font-weight:600}
+.tprompt .thelper{color:var(--fg)}
 .tprompt .when{font-variant-numeric:tabular-nums;white-space:nowrap}
 .tprompt .teng{color:var(--ops);border:1px solid var(--ops);border-radius:2px;padding:0 5px;font-size:11px;white-space:nowrap}
 .tprompt .tgo{margin-left:auto;white-space:nowrap;font:inherit;font-size:11.5px;color:var(--amber);background:none;border:0;padding:0;cursor:pointer}
@@ -3527,27 +3541,56 @@ function traceAnswer(text, sec){
   let user = -1, start = -1;
   sections.forEach((x, k) => { if(x.role === "User" && ++user === sec && start < 0) start = k; });
   if(start < 0) return null;
-  const hasText = x => x.lines.join("").trim() !== "";
+  const agent = x => directAgent(splitNotes(x.lines.join("\n")).notes);
+  const hasText = x => splitNotes(x.lines.join("\n")).text.trim() !== "";
+  const to = agent(sections[start]);
   // Messages just before this one that got no reply of their own: the reply covers them too.
+  // Only ones sent to the same agent: a sub-agent answers what was said to it.
   let before = 0;
-  for(let k = start - 1; k >= 0 && sections[k].role === "User"; k--) if(hasText(sections[k])) before++;
+  for(let k = start - 1; k >= 0 && sections[k].role === "User" && agent(sections[k]) === to; k--) if(hasText(sections[k])) before++;
   const replies = [];
   let after = 0;
   for(let k = start + 1; k < sections.length; k++){
     const x = sections[k];
-    if(x.role === "User"){ if(replies.length) break; if(hasText(x)) after++; continue; }
-    if(x.role === "Agent"){ const t = stripRunningNote(x.lines.join("\n")).trim(); if(t) replies.push(t); }
+    if(x.role === "User"){ if(replies.length || agent(x) !== to) break; if(hasText(x)) after++; continue; }
+    if(x.role === "Agent"){
+      const {text: said, notes} = splitNotes(x.lines.join("\n"), true);
+      if(said.trim()) replies.push(said.trim());
+      // What follows is another thread's: the rest of a turn captured earlier, or the main agent
+      // woken by the news that the sub-agent replied.
+      if(notes.some(n => n.startsWith(NOTE_CONTINUED))) break;
+      if(notes.some(n => n.startsWith(NOTE_EVENT)) && directAgent(notes) !== to) break;
+    }
   }
   return {text: replies.join("\n\n"), before, after};
 }
-// The note a commit made mid-turn ends its trace with ("this turn was still running…") is
-// aGiTrack's, not the agent's words: the reply it promises is shown from the later commit.
-function stripRunningNote(text){
-  const lines = (text || "").replace(/\s+$/, "").split("\n");
-  let end = lines.length;
-  while(end && lines[end-1].trimStart().startsWith(">")) end--;
-  const quote = lines.slice(end).map(l => l.trimStart().slice(1).trim()).join(" ");
-  return quote.startsWith("This turn was still running when this commit was made") ? lines.slice(0, end).join("\n") : text;
+// The notes aGiTrack ends a section of the trace with follow the message with no heading of their
+// own, but are nobody's words: the section's own text, and the notes. `reply` leaves in the ones
+// that explain an agent's reply.
+const NOTE_EVENT = __NOTE_EVENT__, NOTE_ENDED = __NOTE_ENDED__, NOTE_CONTINUED = __NOTE_CONTINUED__;
+const NOTE_OPENINGS = __NOTE_OPENINGS__;
+function splitNotes(text, reply){
+  let lines = (text || "").replace(/\s+$/, "").split("\n");
+  const notes = [];
+  let kept = [];
+  for(;;){
+    let end = lines.length;
+    while(end && lines[end-1].trimStart().startsWith(">")) end--;
+    const block = lines.slice(end);
+    const quote = block.map(l => l.trimStart().slice(1).trim()).join(" ").trim();
+    if(!NOTE_OPENINGS.some(o => quote.startsWith(o))) break;
+    notes.unshift(quote);
+    if(reply && (quote.startsWith(NOTE_EVENT) || quote.startsWith(NOTE_ENDED))) kept = ["", ...block, ...kept];
+    lines = lines.slice(0, end);
+    while(lines.length && !lines[lines.length-1].trim()) lines.pop();
+  }
+  return {text: notes.length ? [...lines, ...kept].join("\n") : text, notes};
+}
+// The sub-agent the notes say a message was sent to directly ("" for the main agent).
+function directAgent(notes){
+  const opening = __NOTE_DIRECT__ + ' "';
+  const note = notes.find(n => n.startsWith(opening));
+  return note ? note.slice(opening.length).split('"')[0] : "";
 }
 // "show answer" takes no line of its own: in a message shown whole it floats at the right of the
 // message's last line; while a long message is cut short (its end hidden) it shares the bottom
@@ -3591,7 +3634,8 @@ function toggleAnswer(btn){
   const turn = c ? (c.turns || []).find(t => (t.path || []).join(".") === (btn.dataset.path || "") && (t.sections || []).includes(sec)) : null;
   const later = turn && turn.later ? turn.later[String(sec)] : null;
   // Which agent answered: named when the commit holds turns from more than one backend.
-  const who = turn && turn.backend && mixedBackends(c) ? turn.backend : "agent";
+  const helper = turn && turn.agents ? turn.agents[String(sec)] : "";
+  const who = helper ? `sub-agent ${helper}` : turn && turn.backend && mixedBackends(c) ? turn.backend : "agent";
   // The backend ended the turn on an error before the agent's final reply (an older record
   // shows the agent's early words as if they were the reply): `turn.ended` says why.
   const ended = !later && turn && turn.ended ? turn.ended[String(sec)] : null;
@@ -3600,7 +3644,7 @@ function toggleAnswer(btn){
     : "";
   const box = document.createElement("div");
   box.className = "tanswer";
-  const laterHtml = later ? `<div class="alabel">${found && found.text ? "the rest of the reply, " : `${who} replied `}in a later commit${later.short ? ` <span class="tsha">${esc(later.short)}</span>` : ""}</div>`+
+  const laterHtml = later ? `<div class="alabel">${found && found.text ? "the rest of the reply, " : `${esc(who)} replied `}in a later commit${later.short ? ` <span class="tsha">${esc(later.short)}</span>` : ""}</div>`+
     `<div class="abody dmsg md">${md(later.text)}</div>` : "";
   // A commit made while the turn was still running, with nothing recording the rest yet: what
   // it holds is only what the agent had said by then.
@@ -3622,7 +3666,7 @@ function toggleAnswer(btn){
     const warn = others
       ? `<div class="awarn">answers this message together with ${others} other${others === 1 ? "" : "s"} ${when}, so it may not match this question exactly</div>`
       : "";
-    box.innerHTML = `<div class="alabel">${(unfinished || ended) && !resumed ? `${who} had said so far` : `${who} replied`}</div>${warn}<div class="abody dmsg md">${md(found.text)}</div>` +
+    box.innerHTML = `<div class="alabel">${(unfinished || ended) && !resumed ? `${esc(who)} had said so far` : `${esc(who)} replied`}</div>${warn}<div class="abody dmsg md">${md(found.text)}</div>` +
       (laterHtml ? `<div class="alater">${laterHtml}</div>` : "") + eventsHtml + (resumed ? "" : unfinished ? cutNote : endNote);
   } else if(later || resumed){
     box.innerHTML = laterHtml + eventsHtml;
@@ -3669,7 +3713,7 @@ function timelineHtml(entries, commitRow){
         // The entry this message is shown with: its own, or the later commit that answers it.
         const owner = turn.owner && turn.owner[String(sec)] != null ? turn.owner[String(sec)] : i;
         items.push({t: sent || c.ts || 0, approx: !sent, follow: k > 0, own: sent !== turn.at, seq: ++seq, i, text,
-          path: turn.path || [], sec, eng, engTitle, owner});
+          path: turn.path || [], sec, eng, engTitle, owner, helper: turn.agents ? turn.agents[String(sec)] : ""});
       });
     }
   });
@@ -3712,7 +3756,7 @@ function timelineHtml(entries, commitRow){
     const eng = it.eng ? `<span class="teng" title="${esc(it.engTitle)}">${esc(it.eng)}</span>` : "";
     // The agent's reply, opened in place: no need to open the (possibly squashed) commit.
     const ans = it.sec == null ? "" : `<button class="tans" data-ans="${it.i}" ${where} aria-expanded="false" title="show what the agent answered, here">show answer</button>`;
-    return `<div class="tprompt clamp" data-c="${it.i}" data-own="${it.owner != null ? it.owner : it.i}"><div class="thead"><span class="twho"><b class="tid">${esc(c.author || "unknown")}</b> ${it.follow ? "followed up" : "asked"}</span>`+
+    return `<div class="tprompt clamp" data-c="${it.i}" data-own="${it.owner != null ? it.owner : it.i}"><div class="thead"><span class="twho"><b class="tid">${esc(c.author || "unknown")}</b> ${it.follow ? "followed up" : "asked"}${it.helper ? ` <span class="thelper" title="sent directly to this sub-agent, not to the main agent">${it.follow ? "with " : ""}sub-agent ${esc(it.helper)}</span>` : ""}</span>`+
       `${eng}${when}${target}</div><div class="tbody md">${md(it.text)}</div>`+
       `<button class="tmore" title="show the whole message">show all</button>`+
       (ans ? `<div class="tfoot">${ans}</div>` : "") + `</div>`;
@@ -4996,3 +5040,13 @@ initHubBar();
 </body>
 </html>
 """
+
+# The page reads the trace the way the server does, so it is given the same note openings.
+for _name, _value in {
+    "__NOTE_EVENT__": EVENT_OPENING,
+    "__NOTE_ENDED__": ENDED_OPENING,
+    "__NOTE_CONTINUED__": CONTINUED_OPENING,
+    "__NOTE_OPENINGS__": TRACE_NOTE_OPENINGS,
+    "__NOTE_DIRECT__": DIRECT_TALK_OPENING,
+}.items():
+    _TEMPLATE = _TEMPLATE.replace(_name, json.dumps(_value))

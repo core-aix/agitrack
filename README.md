@@ -447,7 +447,7 @@ Shared sessions also appear in the [dashboard](#dashboard) under **shared sessio
 
 aGiTrack runs a separate coding agent rather than talking to an AI model itself. Claude (Claude Code), Codex (the OpenAI Codex CLI), Google Antigravity (`agy`), and OpenCode are interchangeable, and every feature works the same with any of them. Each repository remembers which agent it uses; your overall default is stored in `~/.agitrack/config.json`.
 
-To know what to commit, aGiTrack reads the agent's own record of the conversation: the transcript Claude keeps under `~/.claude/projects/`, the rollout file Codex appends under `~/.codex/sessions/`, the JSONL transcript Antigravity writes under `~/.gemini/antigravity-cli/brain/`, and `opencode export` for OpenCode. (In JSON mode it instead runs the agent once per prompt and captures its final reply.)
+To know what to commit, aGiTrack reads the agent's own record of the conversation: the transcript Claude keeps under `~/.claude/projects/`, the rollout file Codex appends under `~/.codex/sessions/`, the JSONL transcript Antigravity writes under `~/.gemini/antigravity-cli/brain/`, and `opencode export` for OpenCode. (In JSON mode it instead runs the agent once per prompt and captures its final reply.) Messages you send **directly to a sub-agent**, instead of to the main agent, are recorded as well, with the sub-agent's reply and a note naming it.
 
 Every feature works on every backend, but the agents themselves differ in what they expose. The honest differences:
 
@@ -460,6 +460,7 @@ Every feature works on every backend, but the agents themselves differ in what t
 | aGiTrack's "don't self-commit" note | yes (`--append-system-prompt` / hook) | background hook (`.codex/hooks.json`) | background hook (`.agents/hooks.json`) | **no** |
 | Reasoning tokens reported separately | no (folded into `output`) | yes | yes | yes |
 | Sub-agent tokens counted | yes (sidechains) | yes (spawned threads) | yes (child conversations) | yes (`task` tool) |
+| Messages you send directly to a sub-agent | yes | yes (where the model accepts them) | yes (`@name`) | yes (`opencode run -s <child session>`) |
 | MCP servers / tools, skills, plugins | yes | yes | MCP, skills, subagents | MCP only |
 
 Two Codex-specific notes worth knowing:

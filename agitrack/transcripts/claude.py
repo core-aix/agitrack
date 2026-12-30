@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -12,7 +13,7 @@ from agitrack import paths
 from agitrack.backends.base import TokenUsage
 from agitrack.fileio import safe_is_dir
 from agitrack.sessions.share_cap import select_kept_indices
-from agitrack.transcripts import capabilities
+from agitrack.transcripts import capabilities, direct
 from agitrack.transcripts.edits import content_from_read_output, seed_file_state, tracked_edit
 from agitrack.transcripts.shell_edits import edits_from_shell
 from agitrack.transcripts.types import (
@@ -985,7 +986,10 @@ def export_session_at(path: Path, *, collect_edits: bool = False) -> ExportedSes
         return None
     try:
         stamp = path.stat()
-        key = (str(path), stamp.st_size, stamp.st_mtime_ns, collect_edits)
+        # A sub-agent the user is talking to writes its own file, not this one, so those files
+        # are part of what "unchanged" means here; other sub-agents' are not (their work shows
+        # up when they report back, as before).
+        key: tuple | None = (str(path), stamp.st_size, stamp.st_mtime_ns, collect_edits, _talked_stamps(path))
     except OSError:
         key = None
     now = time.monotonic()
@@ -1016,15 +1020,26 @@ def export_session_at(path: Path, *, collect_edits: bool = False) -> ExportedSes
                     continue
     except OSError:
         return None
+    talks = _direct_talks(path, rows, collect_edits=collect_edits)
     exported = parse_rows(
         path.stem,
         rows,
-        subagent_tokens=_subagent_token_map(path),
-        subagent_edits=_subagent_edit_map(path) if collect_edits else None,
+        subagent_tokens=_subagent_token_map(path, talks),
+        subagent_edits=_subagent_edit_map(path, talks) if collect_edits else None,
         unmatched_subagent_time=_subagent_unmatched_mtime(path),
         subagent_activity=_subagent_activity(path),
         collect_edits=collect_edits,
     )
+    if talks:
+        direct.credit(exported.turns, [part for talk in talks.values() for part in talk.later])
+        exported.direct_turns = sorted(
+            (turn for talk in talks.values() for turn in talk.exchanges), key=lambda turn: turn.started_at or 0
+        )
+        answering = {agent_id for agent_id, talk in talks.items() if talk.answering}
+        exported.live_subagent_ids = sorted(answering.union(exported.live_subagent_ids))
+        if exported.direct_turns:
+            newest = max(turn.ended_at or 0 for turn in exported.direct_turns)
+            exported.updated = max(exported.updated or 0, newest) or None
     if key is not None:
         _EXPORTS.pop(str(path), None)
         _EXPORTS[str(path)] = (key, exported, time.monotonic())
@@ -1033,7 +1048,263 @@ def export_session_at(path: Path, *, collect_edits: bool = False) -> ExportedSes
     return exported
 
 
-def _subagent_token_map(session_path: Path) -> dict[str | None, TokenUsage]:
+@dataclass
+class _DirectTalk:
+    """One sub-agent's thread that was sent more than the task it was launched with, by the user or
+    by the main agent in a later turn (see transcripts/direct.py)."""
+
+    exchanges: list[SessionTurn]
+    later: list[direct.Handover]
+    # What each of its turns was part of, and the tool calls the turn made, so a sub-agent IT
+    # launched is counted with the same work.
+    owners: list[SessionTurn | direct.Handover | None]
+    tool_ids: list[set[str]]
+    delegated_tokens: TokenUsage
+    delegated_edits: list[FileEdit]
+    answering: bool = False
+
+    def owner_of(self, tool_id: object) -> SessionTurn | direct.Handover | None:
+        return next((owner for owner, ids in zip(self.owners, self.tool_ids) if tool_id in ids), None)
+
+
+# A message sent to a sub-agent after its launch is recorded with its sender, the user or another
+# agent, in either shape a sub-agent's transcript stores one in, so the absence of this settles
+# that it was only ever given one task.
+_SENDER_RE = re.compile(rb'"kind"\s*:\s*"(?:human|coordinator|peer)"')
+# sub-agent transcript -> (how much of it was scanned, whether it holds such a message).
+_TALK_SCANNED: dict[str, tuple[int, bool]] = {}
+
+
+def _holds_direct_talk(agent_path: Path, size: int) -> bool:
+    """Whether anyone wrote to this sub-agent after its launch, reading only what was appended since the last
+    look (a session can hold hundreds of sub-agents, and this is asked on every poll)."""
+    scanned, found = _TALK_SCANNED.get(str(agent_path), (0, False))
+    if size < scanned:
+        scanned, found = 0, False
+    if found or size == scanned:
+        return found
+    try:
+        with agent_path.open("rb") as handle:
+            handle.seek(max(0, scanned - 64))  # overlap: the mark can straddle two reads
+            found = _SENDER_RE.search(handle.read(size - max(0, scanned - 64))) is not None
+    except OSError:
+        return False
+    _TALK_SCANNED[str(agent_path)] = (size, found)
+    return found
+
+
+def _talked_files(session_path: Path) -> list[tuple[Path, int, int]]:
+    """``(path, size, mtime ns)`` of each sub-agent transcript someone wrote to after its launch."""
+    subdir = session_path.with_suffix("") / "subagents"
+    if not safe_is_dir(subdir):
+        return []
+    out: list[tuple[Path, int, int]] = []
+    try:
+        for agent_path in sorted(subdir.glob("agent-*.jsonl")):
+            stamp = agent_path.stat()
+            if _holds_direct_talk(agent_path, stamp.st_size):
+                out.append((agent_path, stamp.st_size, stamp.st_mtime_ns))
+    except OSError:
+        return out
+    return out
+
+
+def _talked_stamps(session_path: Path) -> tuple:
+    return tuple((path.name, size, mtime) for path, size, mtime in _talked_files(session_path))
+
+
+def _agent_id_of(agent_path: Path) -> str:
+    return agent_path.name[len("agent-") : -len(".jsonl")]
+
+
+def _direct_talks(session_path: Path, main_rows: list[dict], *, collect_edits: bool) -> dict[str, _DirectTalk]:
+    """``agent id -> its thread split into exchanges and delegated work``, for each sub-agent
+    someone wrote to after its launch. Empty for a session with none, which then costs nothing
+    more."""
+    talks: dict[str, _DirectTalk] = {}
+    main_ids: set[str] | None = None
+    for agent_path, _size, mtime_ns in _talked_files(session_path):
+        if main_ids is None:
+            main_ids = {str(row["uuid"]) for row in main_rows if row.get("uuid")}
+        rows: list[dict] = []
+        try:
+            with agent_path.open("r", encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(row, dict):
+                        rows.append(row)
+        except OSError:
+            continue
+        agent_id = _agent_id_of(agent_path)
+        thread, opened_by_user, handed = _direct_rows(rows, main_ids)
+        if not opened_by_user and len(handed) < 2:
+            continue
+        tool_ids: list[set[str]] = []
+        parsed = parse_rows(agent_id, thread, collect_edits=collect_edits, turn_tool_ids=tool_ids)
+        meta = _subagent_meta(agent_path) or {}
+        name = direct.clean_name(meta.get("name"), meta.get("description"), meta.get("agentType"))
+        parts = direct.split(
+            parsed.turns,
+            _subagent_file_tokens(agent_path),
+            from_user=opened_by_user,
+            handed=handed,
+            agent_id=agent_id,
+            agent_name=name,
+            last_write=mtime_ns / 1e9,
+        )
+        talks[agent_id] = _DirectTalk(
+            exchanges=parts.exchanges,
+            later=parts.later,
+            owners=parts.owners,
+            tool_ids=tool_ids,
+            delegated_tokens=parts.tokens,
+            delegated_edits=parts.edits,
+            answering=parts.answering
+            or bool(parts.owners and parts.owners[-1] is not None and parsed.live_subagent_ids),
+        )
+    return talks
+
+
+# How Claude Code hands a sub-agent a message the user sent it once it had finished: the words,
+# inside a note telling the sub-agent what they are. Only the words are the user's.
+_MID_TURN_WRAPPER_RE = re.compile(
+    r"\A\s*The user sent a new message while you were working:\n(?P<text>.*?)"
+    r"(?:\n\s*\n(?:This is how Claude Code surfaces|IMPORTANT: ).*)?\Z",
+    re.DOTALL,
+)
+
+
+def _direct_message(row: dict) -> tuple[str, str] | None:
+    """``(id, text)`` of a message the user sent straight to this sub-agent, or None. Two shapes:
+    an ``attachment`` when the sub-agent was working, a meta ``user`` row when it had finished.
+    A copy of what the user told the MAIN conversation also reaches some sub-agents, marked with
+    another origin or ``forwardedIntent``; it is recorded where it was said."""
+    if row.get("type") == "attachment":
+        att = _as_dict(row.get("attachment"))
+        if att.get("type") != "queued_command" or att.get("isMeta") or att.get("forwardedIntent"):
+            return None
+        if att.get("commandMode") not in (None, "prompt") or _as_dict(att.get("origin")).get("kind") != "human":
+            return None
+        text, message_id = _plain_text(att.get("prompt")), att.get("source_uuid")
+    elif row.get("type") == "user":
+        if _as_dict(row.get("origin")).get("kind") != "human" or row.get("forwardedIntent"):
+            return None
+        text, message_id = _plain_text(_as_dict(row.get("message")).get("content")), row.get("shownAs")
+        wrapped = _MID_TURN_WRAPPER_RE.match(text)
+        text = wrapped.group("text").strip() if wrapped else text
+    else:
+        return None
+    if not text or text.startswith("/") or text.startswith(_INTERRUPT_MARKER):
+        return None
+    return str(message_id or row.get("uuid") or ""), text
+
+
+def _plain_text(content: object) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        blocks = (b.get("text") for b in content if isinstance(b, dict) and b.get("type") == "text")
+        return "".join(text for text in blocks if isinstance(text, str)).strip()
+    return ""
+
+
+def _direct_rows(rows: list[dict], main_ids: set[str]) -> tuple[list[dict], set[str], set[str]]:
+    """A sub-agent's rows as an ordinary conversation for :func:`parse_rows`; the ids of the rows
+    that can open a turn of the user's in it: their messages, and what the sub-agent said when a
+    background task it had started for them woke it; and the ids of the messages other agents
+    sent it. The delegated task and the main agent's later messages become prompts too, so the split falls where the work changed hands; one that arrives while
+    the sub-agent is still answering the user is folded into that answer."""
+    out: list[dict] = []
+    opened: set[str] = set()
+    handed: set[str] = set()
+    seen: set[str] = set()
+    started_for_user: dict[str, bool] = {}  # tool call -> whether it was made while answering the user
+    with_user = busy = False
+    for row in rows:
+        # The parent links only say which drafts were abandoned, which a sub-agent's thread has
+        # none of, and the rows added below would read as such drafts.
+        plain = {k: v for k, v in row.items() if k not in ("isSidechain", "parentUuid")}
+        sent = _direct_message(row)
+        if sent is not None:
+            message_id, text = sent
+            if message_id in seen or message_id in main_ids:
+                continue
+            seen.add(message_id)
+            base = {"uuid": message_id, "timestamp": row.get("timestamp")}
+            if with_user and busy:
+                queued = {"type": "queued_command", "commandMode": "prompt", "prompt": text}
+                out.append({**base, "type": "attachment", "attachment": queued})
+            else:
+                out.append({**base, "type": "user", "message": {"role": "user", "content": text}})
+                opened.add(message_id)
+                with_user = busy = True
+            continue
+        kind = row.get("type")
+        if kind == "attachment" and _task_notification_kind(row) is None:
+            continue  # context handed to the sub-agent, never a message to it
+        if kind == "assistant":
+            message = _as_dict(row.get("message"))
+            busy = message.get("stop_reason") in (None, "tool_use")
+            calls: set[str] = set()
+            _collect_tool_use_ids(message, calls)
+            started_for_user.update(dict.fromkeys(calls, with_user))
+            if with_user:
+                opened.add(str(row.get("uuid") or ""))
+        elif not (with_user and busy) and _task_notification_kind(row) is not None:
+            # News of a background task belongs to whoever the task was started for.
+            call = _NOTIFICATION_TOOL_USE_ID_RE.search(_notification_row_text(row))
+            with_user = started_for_user.get(call.group(1), with_user) if call else with_user
+        elif kind == "user" and _is_interrupt_marker(row):
+            busy = False
+        elif kind == "user" and _task_notification_kind(row) is None and not row.get("isCompactSummary"):
+            from_agent = _as_dict(row.get("origin")).get("kind") in ("coordinator", "peer")
+            content = _as_dict(row.get("message")).get("content")
+            blocks = content if isinstance(content, list) else []
+            results = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_result"]
+            if results:  # a tool's output, whatever note the harness put beside it
+                plain["message"] = {"role": "user", "content": results}
+                out.append(plain)
+                continue
+            text = _plain_text(content)
+            if text and (from_agent or not row.get("isMeta")) and _slash_command_name(row) is None:
+                if with_user and busy:
+                    continue
+                plain = {
+                    "type": "user",
+                    "uuid": row.get("uuid"),
+                    "timestamp": row.get("timestamp"),
+                    "message": {"role": "user", "content": text},
+                }
+                handed.add(str(row.get("uuid") or ""))
+                with_user, busy = False, True
+        out.append(plain)
+    return out, opened, handed
+
+
+def _credited_to(agent_path: Path, talks: dict[str, _DirectTalk]) -> SessionTurn | direct.Handover | None:
+    """The exchange or handover a sub-agent was launched in (itself, or the sub-agent that
+    launched it), or None when its work belongs to the turn that delegated the whole tree."""
+    meta = _subagent_meta(agent_path)
+    seen: set[str] = set()
+    while meta is not None:
+        parent = meta.get("parentAgentId")
+        if not isinstance(parent, str) or not parent or parent in seen:
+            return None
+        seen.add(parent)
+        talk = talks.get(parent)
+        owner = talk.owner_of(meta.get("toolUseId")) if talk is not None else None
+        if owner is not None:
+            return owner
+        meta = _subagent_meta(agent_path.with_name(f"agent-{parent}.jsonl"))
+    return None
+
+
+def _subagent_token_map(
+    session_path: Path, talks: dict[str, _DirectTalk] | None = None
+) -> dict[str | None, TokenUsage]:
     """Sub-agent token usage for a Claude session, keyed by the parent Task tool_use id.
 
     Newer Claude Code records each Task/Agent sub-agent in its OWN transcript file under
@@ -1043,7 +1314,10 @@ def _subagent_token_map(session_path: Path) -> dict[str | None, TokenUsage]:
     sub-agent's assistant usage into the sub-agent buckets, keyed by that tool id so the
     caller (`parse_rows`) can attribute it to the turn that launched it. A sub-agent file
     with no readable tool id is keyed under None (attributed to the latest turn rather
-    than dropped). Returns an empty map when the session has no sub-agents."""
+    than dropped). Returns an empty map when the session has no sub-agents.
+
+    ``talks`` are the sub-agents someone wrote to after their launch: only what each was launched
+    for is counted here, and one launched from inside the rest is counted with it."""
     subdir = session_path.with_suffix("") / "subagents"
     if not safe_is_dir(subdir):
         return {}
@@ -1053,11 +1327,19 @@ def _subagent_token_map(session_path: Path) -> dict[str | None, TokenUsage]:
     except OSError:
         return {}
     for agent_path in agent_files:
-        out.setdefault(_subagent_tool_use_id(agent_path), TokenUsage()).add(_subagent_file_tokens(agent_path))
+        talk = (talks or {}).get(_agent_id_of(agent_path))
+        usage = talk.delegated_tokens if talk is not None else _subagent_file_tokens(agent_path)
+        exchange = _credited_to(agent_path, talks) if talks else None
+        if exchange is not None:
+            exchange.tokens.add(usage)
+        else:
+            out.setdefault(_subagent_tool_use_id(agent_path), TokenUsage()).add(usage)
     return out
 
 
-def _subagent_edit_map(session_path: Path) -> dict[str | None, list[FileEdit]]:
+def _subagent_edit_map(
+    session_path: Path, talks: dict[str, _DirectTalk] | None = None
+) -> dict[str | None, list[FileEdit]]:
     """The files each sub-agent changed, keyed by the parent Task tool_use id — the edit
     counterpart of :func:`_subagent_token_map` (Codex has had this as ``_subagent_work``).
 
@@ -1082,7 +1364,13 @@ def _subagent_edit_map(session_path: Path) -> dict[str | None, list[FileEdit]]:
         return {}
     out: dict[str | None, list[FileEdit]] = {}
     for agent_path in agent_files:
-        out.setdefault(_subagent_tool_use_id(agent_path), []).extend(_subagent_file_edits(agent_path))
+        talk = (talks or {}).get(_agent_id_of(agent_path))
+        edits = talk.delegated_edits if talk is not None else _subagent_file_edits(agent_path)
+        exchange = _credited_to(agent_path, talks) if talks else None
+        if exchange is not None:
+            exchange.edits.extend(edits)
+        else:
+            out.setdefault(_subagent_tool_use_id(agent_path), []).extend(edits)
     return out
 
 
@@ -1342,6 +1630,7 @@ def parse_rows(
     unmatched_subagent_time: int | None = None,
     subagent_activity: dict[str, int] | None = None,
     collect_edits: bool = False,
+    turn_tool_ids: list[set[str]] | None = None,
 ) -> ExportedSession:
     # `subagent_tokens` maps a Task tool_use id -> the sub-agent's token usage (in the
     # sub-agent buckets), for newer Claude Code where each sub-agent is recorded in its
@@ -1356,8 +1645,10 @@ def parse_rows(
     # file, the freshest evidence available that it is still working (see
     # `_subagent_activity`). Injected rather than read here so parse_rows stays a pure
     # function of `rows`.
+    #
+    # `turn_tool_ids`, when given, is filled with the tool calls each returned turn made.
     turns: list[SessionTurn] = []
-    tool_ids_per_turn: list[set[str]] = []
+    tool_ids_per_turn: list[set[str]] = turn_tool_ids if turn_tool_ids is not None else []
     # Prompts the user edited before the agent answered: their rows are still in the file
     # but nothing descends from them (see _superseded_prompt_ids).
     superseded = _superseded_prompt_ids(rows)
@@ -1739,6 +2030,9 @@ def _usage_once(message: dict, counted_ids: set[str], *, sidechain: bool = False
 
 
 _NOTIFICATION_TASK_ID_RE = re.compile(r"<task-id>\s*([^<\s]+)\s*</task-id>")
+
+
+_NOTIFICATION_TOOL_USE_ID_RE = re.compile(r"<tool-use-id>\s*([^<\s]+)\s*</tool-use-id>")
 
 
 def _notification_task_id(row: dict) -> str | None:

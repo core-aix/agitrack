@@ -44,7 +44,7 @@ from pathlib import Path
 
 from agitrack.commits import METADATA_HEADER
 from agitrack.commits.message import is_fully_tracked_message
-from agitrack.commits.message import mask_paths, strip_pasted_content_tags
+from agitrack.commits.message import mask_paths, split_trace_notes, strip_pasted_content_tags
 from agitrack.git import GitRepo
 from agitrack.metrics import pricing, progress
 
@@ -1487,7 +1487,8 @@ def _extract_user_prompts(body: str) -> list[str]:
             while index < len(lines) and not lines[index].startswith(("## ", "# ")):
                 entry.append(lines[index].strip())
                 index += 1
-            text = " ".join(part for part in entry if part)
+            words, _notes = split_trace_notes("\n".join(entry))  # aGiTrack's notes are not the user's
+            text = " ".join(part for part in words.splitlines() if part)
             if text:
                 prompts.append(text)
         else:

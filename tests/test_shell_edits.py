@@ -631,8 +631,8 @@ def test_opencode_subagent_edits_land_on_the_turn_that_launched_it(monkeypatch, 
     work = opencode._collect_subagent_work(tmp_path, "P", parent, collect_edits=True)
     turn = opencode.parse_exported_session(
         parent,
-        subagent_tokens={c: u for c, (u, _e) in work.items()},
-        subagent_edits={c: e for c, (_u, e) in work.items()},
+        subagent_tokens={c: w.usage for c, w in work.items()},
+        subagent_edits={c: w.edits for c, w in work.items()},
         collect_edits=True,
     ).turns[0]
     assert [e.path for e in turn.edits] == ["/r/sub.py"]
@@ -659,7 +659,7 @@ def test_codex_subagent_shell_edits_are_collected(monkeypatch, tmp_path):
     monkeypatch.setattr(codex, "_spawned_thread_ids", lambda sid: [])
 
     work = codex._subagent_work("parent", extra_children=["child"], collect_edits=True)
-    _usage, edits = work["child"]
+    edits = work["child"].edits
     assert [e.path for e in edits] == ["/r/sub.py"]
     assert edits[0].insertions == 1
 

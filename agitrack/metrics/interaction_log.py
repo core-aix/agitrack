@@ -25,6 +25,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone, tzinfo
 
+from agitrack.commits.message import EVENT_OPENING, TRACE_NOTE_OPENINGS
 from agitrack.metrics.collect import CommitStat, Dashboard, _iso_epoch
 
 EXPORT_FORMATS = ("markdown", "json", "csv", "text")
@@ -54,13 +55,8 @@ _EXTENSIONS = {"markdown": "md", "json": "json", "csv": "csv", "text": "txt"}
 # Notes aGiTrack writes into a trace as a blockquote (commits/message.py). They follow a message
 # with no heading of their own, so they are told apart from a message that merely QUOTES
 # something by how they begin.
-_NOTE_OPENINGS = (
-    "The agent was woken here by a background event",
-    "This turn was still running when this commit was made",
-    "Continued from the interaction recorded in the previous commit",
-    "The turn ended without a final reply from the agent",
-)
-_EVENT_OPENING = _NOTE_OPENINGS[0]
+_NOTE_OPENINGS = TRACE_NOTE_OPENINGS
+_EVENT_OPENING = EVENT_OPENING
 _TOKEN_KEYS = ("input", "output", "cache_read", "cache_write", "reasoning")
 
 

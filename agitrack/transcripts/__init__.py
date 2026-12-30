@@ -6,7 +6,16 @@ from agitrack.transcripts.types import (
     ExportedSession,
     SessionRef,
     SessionTurn,
+    direct_turns_after,
+    merge_direct_turns,
     turns_after,
 )
 
-__all__ = ["ExportedSession", "SessionRef", "SessionTurn", "turns_after"]
+__all__ = [
+    "ExportedSession",
+    "SessionRef",
+    "SessionTurn",
+    "direct_turns_after",
+    "merge_direct_turns",
+    "turns_after",
+]

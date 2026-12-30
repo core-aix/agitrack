@@ -27,6 +27,7 @@ import subprocess
 import time
 import urllib.parse
 import uuid
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -36,6 +37,7 @@ from agitrack.backends.base import TokenUsage
 from agitrack.fileio import atomic_write_text, read_json_object
 from agitrack.proc import UTF8_TEXT, console_isolation_kwargs, resolve_subprocess_command, which_executable
 from agitrack.transcripts import capabilities as caps
+from agitrack.transcripts import direct
 from agitrack.transcripts.edits import content_from_read_output, merge_edits_by_path, seed_file_state, tracked_edit
 from agitrack.transcripts.shell_edits import edits_from_shell
 from agitrack.transcripts.types import (
@@ -564,6 +566,10 @@ def _extract_subagent_ids_from_result(content: str) -> list[str]:
     return list(dict.fromkeys(_UUID_RE.findall(content)))
 
 
+# The sources a prompt a PERSON sent is recorded with.
+_HUMAN_SOURCES = ("USER_EXPLICIT", "USER", "USER_QUEUED")
+
+
 def _new_turn(step_index: int, prompt: str, stamp: int | None, *, backend_version: str | None) -> dict:
     return {
         "user_step_index": step_index,
@@ -597,7 +603,7 @@ def parse_rows(
     *,
     collect_edits: bool = False,
     mcp_servers=(),
-    subagent_work: "dict[str, tuple[TokenUsage, list[FileEdit]]] | None" = None,
+    subagent_work: "dict[str, _ChildWork] | None" = None,
     cwd: str = "",
     backend_version: str | None = None,
     session_idle: bool | None = None,
@@ -610,6 +616,9 @@ def parse_rows(
     pending_read_paths: list[str] = []
     pending_subagent_results = 0
     pending_compactions = 0
+    # The step of a message (a sub-agent's report, "gone idle") that reached the agent after it had
+    # finished its reply, waiting to see whether the agent answers it.
+    woken_by: tuple[int, int | None] | None = None
 
     def finalize(turn: dict, *, is_last: bool) -> SessionTurn:
         messages = [m for m in turn["agent_messages"] if m]
@@ -618,8 +627,8 @@ def parse_rows(
         for child_id in dict.fromkeys(turn["child_ids"]):
             work = (subagent_work or {}).get(child_id)
             if work is not None:
-                tokens.add(work[0])
-                edits.extend(work[1])
+                tokens.add(work.tokens)
+                edits.extend(work.edits)
         # Skills stay active for the rest of the conversation until context is compacted.
         skills = list(dict.fromkeys([*turn["skills"], *active_skills]))
         capability = caps.collect(
@@ -689,11 +698,12 @@ def parse_rows(
 
         if row_type == "USER_INPUT":
             # Only genuine human prompts open turns; ignore system-generated injections.
-            if source and source not in ("USER_EXPLICIT", "USER", "USER_QUEUED"):
+            if source and source not in _HUMAN_SOURCES:
                 continue
             prompt = _unwrap_user_prompt(row.get("content"))
             if not prompt:
                 continue
+            woken_by = None
             if current is not None:
                 turns.append(finalize(current, is_last=False))
             current = _new_turn(step_index, prompt, stamp, backend_version=backend_version)
@@ -732,9 +742,25 @@ def parse_rows(
                     current["skills"].extend(active_skills)
                 pending_read_paths.clear()
                 pending_subagent_results = 0
+            elif current["agent_messages"] and not current["pending_tool_calls"] and "[Message]" in sys_content:
+                woken_by = (step_index, stamp)
             continue
 
         if row_type == "PLANNER_RESPONSE":
+            if woken_by is not None:
+                # The agent is answering a sub-agent's report or notice, not the user: a turn of
+                # its own, like any other background event. Left in the finished turn it moved
+                # that turn's last message, which a commit may already have recorded, and what it
+                # said and spent here was then recorded nowhere. Opened only now, because the
+                # agent may never answer, and an open turn would hold commits back.
+                turns.append(finalize(current, is_last=False))
+                current = _new_turn(woken_by[0], _BACKGROUND_TURN_LABEL, woken_by[1], backend_version=backend_version)
+                current["ended_at"] = stamp or current["ended_at"]
+                woken_by = None
+                if active_skills:
+                    current["skills"].extend(active_skills)
+                pending_read_paths.clear()
+                pending_subagent_results = 0
             raw_model = row.get("model")
             raw_model_str = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
             base_model, parsed_effort = _split_model_and_effort(raw_model_str)
@@ -842,19 +868,32 @@ def _child_ids_in_rows(rows: list[dict]) -> list[str]:
     return found
 
 
+@dataclass
+class _ChildWork:
+    """What one sub-agent conversation holds: its delegated consumption and edits (nested
+    sub-agents included), and the exchanges the user held with it directly (nested ones' too)."""
+
+    tokens: TokenUsage
+    edits: list[FileEdit]
+    exchanges: list[SessionTurn] = field(default_factory=list)
+    answering: list[str] = field(default_factory=list)
+    later: list[direct.Handover] = field(default_factory=list)
+
+
 def _subagent_work(
     session_id: str,
+    rows: list[dict],
     *,
-    extra_children: list[str] | None = None,
     collect_edits: bool = False,
     cwd: str = "",
     visited: set[str] | None = None,
-) -> dict[str, tuple[TokenUsage, list[FileEdit]]]:
+) -> dict[str, _ChildWork]:
     """Recursively collect subagent tokens and file edits keyed by direct child conversation id."""
     seen = visited if visited is not None else set()
     seen.add(session_id)
-    children = list(dict.fromkeys([*_child_ids_from_db(session_id), *(extra_children or [])]))
-    out: dict[str, tuple[TokenUsage, list[FileEdit]]] = {}
+    children = list(dict.fromkeys([*_child_ids_from_db(session_id), *_child_ids_in_rows(rows)]))
+    names = _child_names_in_rows(rows)
+    out: dict[str, _ChildWork] = {}
     for child_id in children:
         if child_id in seen:
             continue
@@ -864,32 +903,141 @@ def _subagent_work(
         child_rows = _read_rows(path)
         if not child_rows:
             continue
+        nested = _subagent_work(child_id, child_rows, collect_edits=collect_edits, cwd=cwd, visited=seen)
         tokens = TokenUsage()
-        edits: list[FileEdit] = []
-        file_state: dict[str, str] = {}
         for row in child_rows:
-            if str(row.get("type") or "").upper() != "PLANNER_RESPONSE":
-                continue
-            tokens.add(_step_tokens(row, subagent=True))
-            if collect_edits:
+            if str(row.get("type") or "").upper() == "PLANNER_RESPONSE":
+                tokens.add(_step_tokens(row, subagent=True))
+        for inner in nested.values():
+            direct.fold_in(inner.tokens, inner.edits, inner.later)
+            tokens.add(inner.tokens)
+        work = _ChildWork(tokens=tokens, edits=[])
+        for inner in nested.values():
+            work.exchanges.extend(inner.exchanges)
+            work.answering.extend(inner.answering)
+        out[child_id] = work
+        thread, opened_by_user, handed = _direct_rows(child_rows, child_id)
+        if opened_by_user or len(handed) > 1:
+            # It was sent more than the task it was launched with. Read it as a conversation, so
+            # each exchange with the user (`@name message`) is a turn with its own reply.
+            summary = _summary_row(child_id)
+            running = summary is not None and str(summary.get("status") or "").upper() == "CASCADE_RUN_STATUS_RUNNING"
+            parsed = parse_rows(
+                thread,
+                collect_edits=collect_edits,
+                subagent_work=nested,
+                cwd=cwd,
+                backend_version=_installed_cli_version(),
+                session_idle=False if running else None,
+            )
+            parts = direct.split(
+                parsed,
+                tokens,
+                from_user=opened_by_user,
+                handed=handed,
+                agent_id=child_id,
+                agent_name=names.get(child_id, ""),
+                last_write=_mtime(path),
+            )
+            for turn in parts.exchanges:
+                # Step numbers restart in every conversation, so they are qualified here.
+                turn.user_message_id = f"{child_id}:{turn.user_message_id}"
+                if turn.assistant_message_id:
+                    turn.assistant_message_id = f"{child_id}:{turn.assistant_message_id}"
+            work.tokens, work.edits, work.later = parts.tokens, parts.edits, parts.later
+            work.exchanges.extend(parts.exchanges)
+            if parts.answering:
+                work.answering.append(child_id)
+        elif collect_edits:
+            file_state: dict[str, str] = {}
+            for row in child_rows:
+                if str(row.get("type") or "").upper() != "PLANNER_RESPONSE":
+                    continue
                 for call in row.get("tool_calls") or []:
                     if not isinstance(call, dict):
                         continue
                     tname = str(call.get("name") or "").strip()
                     if tname:
-                        edits.extend(_edits_from_tool_call(tname, _decoded_args(call.get("args")), file_state, cwd=cwd))
-        nested = _subagent_work(
-            child_id,
-            extra_children=_child_ids_in_rows(child_rows),
-            collect_edits=collect_edits,
-            cwd=cwd,
-            visited=seen,
-        )
-        for sub_tokens, sub_edits in nested.values():
-            tokens.add(sub_tokens)
-            edits.extend(sub_edits)
-        out[child_id] = (tokens, merge_edits_by_path(edits))
+                        work.edits.extend(
+                            _edits_from_tool_call(tname, _decoded_args(call.get("args")), file_state, cwd=cwd)
+                        )
+            for inner in nested.values():
+                work.edits.extend(inner.edits)
+        work.edits = merge_edits_by_path(work.edits)
     return out
+
+
+_MESSAGE_SENDER_RE = re.compile(r"\[Message\][^\n]*?\bsender=(\S+)")
+
+
+def _from_another_agent(content: str, own_id: str) -> bool:
+    """Whether a sub-agent's ``SYSTEM_MESSAGE`` was sent by another agent, rather than being a
+    notice about its own background work (whose sender is the system, or a task of its own)."""
+    match = _MESSAGE_SENDER_RE.search(content)
+    return match is not None and match.group(1) != "system" and match.group(1).partition("/")[0] != own_id
+
+
+def _direct_rows(rows: list[dict], own_id: str) -> tuple[list[dict], set[str], set[str]]:
+    """A sub-agent's rows as an ordinary conversation for :func:`parse_rows`; the ids of the
+    messages that can open a turn of the user's in it: their own, and the news of a background
+    task the sub-agent had started for them; and those of the messages other agents sent it. A
+    person's message is a ``USER_INPUT``; the
+    delegated task, the main agent's later messages and other agents' are ``SYSTEM_MESSAGE``
+    rows, which here open turns of their own so the split falls where the work changed hands.
+    One that arrives while the sub-agent is still answering the user stays in that answer."""
+    out: list[dict] = []
+    opened: set[str] = set()
+    handed: set[str] = set()
+    for_user: dict[int, bool] = {}  # step -> whether the sub-agent was then answering the user
+    with_user = busy = False
+    for idx, row in enumerate(rows):
+        kind = str(row.get("type") or "").upper()
+        source = str(row.get("source") or "").upper()
+        step = _int(row.get("step_index")) if "step_index" in row else idx
+        if kind == "USER_INPUT" and source in _HUMAN_SOURCES and _unwrap_user_prompt(row.get("content")):
+            opened.add(f"step-{step}")
+            with_user = busy = True
+        elif kind == "PLANNER_RESPONSE":
+            busy = bool(row.get("tool_calls"))
+        elif kind == "SYSTEM_MESSAGE" and not (with_user and busy):
+            content = row.get("content") if isinstance(row.get("content"), str) else ""
+            task = _MESSAGE_SENDER_RE.search(content or "")
+            launched = task.group(1).rpartition("/task-")[2] if task is not None else ""
+            theirs = for_user.get(int(launched), with_user) if launched.isdigit() else with_user
+            if theirs:
+                opened.add(f"step-{step}")
+            # News of a background task belongs to whoever the task was started for: one started
+            # for the delegated work and finishing after an exchange goes back to that work.
+            sent = _from_another_agent(content or "", own_id)
+            if sent:
+                handed.add(f"step-{step}")
+            if not out or sent or (with_user and not theirs):
+                row = {**row, "type": "USER_INPUT", "source": "USER", "content": "(delegated)"}
+                opened.discard(f"step-{step}")
+                with_user, busy = False, True
+            else:
+                with_user = theirs
+        for_user[step] = with_user
+        out.append(row if "step_index" in row else {**row, "step_index": idx})
+    return out, opened, handed
+
+
+def _child_names_in_rows(rows: list[dict]) -> dict[str, str]:
+    """``child conversation id -> the name the agent gave it``, from the calls that launched it."""
+    names: dict[str, str] = {}
+    pending: list[str] = []
+    for row in rows:
+        if str(row.get("type") or "").upper() == "PLANNER_RESPONSE":
+            pending = []
+            for call in row.get("tool_calls") or []:
+                if isinstance(call, dict) and str(call.get("name") or "").lower() in _SUBAGENT_SPAWN_TOOLS:
+                    args = _decoded_args(call.get("args"))
+                    pending.append(direct.clean_name(args.get("Role"), args.get("TypeName"), args.get("name")))
+        elif pending and isinstance(row.get("content"), str):
+            name = pending.pop(0)
+            for child_id in _extract_subagent_ids_from_result(row["content"]):
+                names.setdefault(child_id, name)
+    return names
 
 
 def live_subagent_ids(session_id: str, rows: list[dict], *, extra_children: list[str] | None = None) -> list[str]:
@@ -1080,7 +1228,22 @@ def recent_sessions(since: float) -> list[tuple[SessionRef, str, Path]]:
     routing."""
     programmatic = _programmatic_ids()
     results: list[tuple[SessionRef, str, Path]] = []
-    for row in _all_summary_rows():
+    rows = _all_summary_rows()
+    # The user can talk to a sub-agent without its conversation's own file moving, so a
+    # sub-agent's activity is its conversation's.
+    parents = {str(row.get("conversation_id") or ""): str(row.get("parent_conversation_id") or "") for row in rows}
+    spoken: dict[str, float] = {}
+    for row in rows:
+        root = str(row.get("conversation_id") or "")
+        updated = _summary_updated(row)
+        if updated < since:
+            continue
+        for _depth in range(10):  # bounded: a corrupt parent link must not loop
+            if not parents.get(root):
+                break
+            root = parents[root]
+        spoken[root] = max(updated, spoken.get(root, 0.0))
+    for row in rows:
         if _is_subagent_row(row):
             continue
         cid = str(row.get("conversation_id") or "").strip()
@@ -1089,14 +1252,16 @@ def recent_sessions(since: float) -> list[tuple[SessionRef, str, Path]]:
         transcript = session_transcript_path(cid)
         if transcript is None:
             continue
-        updated = max(_summary_updated(row, transcript), _mtime(transcript))
+        updated = max(_summary_updated(row, transcript), _mtime(transcript), spoken.get(cid, 0.0))
         if updated < since:
             continue
         workspaces = _parse_workspace_uris(row.get("workspace_uris"))
         cwd = workspaces[0] if workspaces else ""
         if not cwd:
             continue
-        results.append((_make_ref(row, programmatic), cwd, transcript))
+        ref = _make_ref(row, programmatic)
+        ref.updated = max(ref.updated, updated)
+        results.append((ref, cwd, transcript))
     return results
 
 
@@ -1251,11 +1416,8 @@ def export_session_at(
         elif status == "CASCADE_RUN_STATUS_RUNNING":
             session_idle = False
     extra_children = _child_ids_in_rows(rows)
-    sub_work = (
-        _subagent_work(resolved_id, extra_children=extra_children, collect_edits=collect_edits, cwd=cwd)
-        if resolved_id
-        else {}
-    )
+    sub_work = _subagent_work(resolved_id, rows, collect_edits=collect_edits, cwd=cwd) if resolved_id else {}
+    exchanges = [turn for work in sub_work.values() for turn in work.exchanges]
     turns = parse_rows(
         rows,
         collect_edits=collect_edits,
@@ -1265,14 +1427,19 @@ def export_session_at(
         backend_version=_installed_cli_version(),
         session_idle=session_idle,
     )
+    direct.credit(turns, [part for work in sub_work.values() for part in work.later])
     model = next((t.model for t in reversed(turns) if t.model), None)
     updated = int(max(_mtime(path), (_summary_updated(summary, path) if summary else 0.0))) or None
+    live = live_subagent_ids(resolved_id, rows, extra_children=extra_children)
     return ExportedSession(
         session_id=resolved_id,
         model=model,
         updated=updated,
         turns=turns,
-        live_subagent_ids=live_subagent_ids(resolved_id, rows, extra_children=extra_children),
+        live_subagent_ids=list(
+            dict.fromkeys([*live, *(child for work in sub_work.values() for child in work.answering)])
+        ),
+        direct_turns=sorted(exchanges, key=lambda turn: turn.started_at or 0),
     )
 
 

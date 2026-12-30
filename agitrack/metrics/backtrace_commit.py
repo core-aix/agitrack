@@ -45,6 +45,7 @@ class _TurnRec:
     user_prompt: str
     final_response: str
     queued_followups: list[str] = field(default_factory=list)
+    agent_name: str = ""  # the sub-agent this was said to directly, "" for the main agent
     session_id: str = ""
     reasoning_effort: str | None = None
     # The extensions this turn used (MCP servers/tools, skills, sub-agents) — carried through so a
@@ -245,7 +246,7 @@ def _commit_message(repo, sha: str) -> str:
 
 
 def _already_committed_turns(root: Path) -> tuple[dict[str, int], set[str]]:
-    """What git already accounts for: ``({session_id: last committed turn index}, {turn ids})``.
+    """What git already accounts for: ``({thread id: last committed turn index}, {turn ids})``.
 
     aGiTrack commits record ``backend_session_id`` plus ``conversation_anchor`` — the last
     message id that commit covered — so within a session every turn up to the newest anchor
@@ -268,12 +269,17 @@ def _already_committed_turns(root: Path) -> tuple[dict[str, int], set[str]]:
             continue
         if exported is None:
             continue
-        committed = [i for i, turn in enumerate(exported.turns) if (turn.assistant_message_id or "") in session_anchors]
-        if not committed:
-            continue
-        cutoff = max(committed)
-        cutoffs[source.ref_id] = max(cutoffs.get(source.ref_id, -1), cutoff)
-        for turn in exported.turns[: cutoff + 1]:
+        # Per thread, the conversation's own or a sub-agent's the user talked to directly: each has
+        # its own anchors, so one position cannot stand for both.
+        turns = exported.all_turns()
+        reached: dict[str, int] = {}
+        for i, turn in enumerate(turns):
+            if (turn.assistant_message_id or "") in session_anchors:
+                reached[turn.agent_id] = i
+        for i, turn in enumerate(turns):
+            if i > reached.get(turn.agent_id, -1):
+                continue
+            cutoffs[turn.agent_id or source.ref_id] = max(cutoffs.get(turn.agent_id or source.ref_id, -1), i)
             identity = bt._turn_key(source.backend, turn.assistant_message_id or "")
             if identity:
                 ids.add(identity)
@@ -317,13 +323,13 @@ def _gather_turns(root: Path) -> list[_TurnRec]:
         if exported is None:
             continue
         bases = bt._relativize_bases(root, source.base_dir)
-        for turn_index, turn in enumerate(exported.turns):
+        for turn_index, turn in enumerate(exported.all_turns()):
             identity = bt._turn_key(source.backend, turn.assistant_message_id or "")
             if identity:
                 if identity in seen:
                     continue  # an older fork of a turn already taken from a newer session
                 seen.add(identity)
-            if _is_tracked(tracked, exported.session_id, turn_index, identity):
+            if _is_tracked(tracked, turn.agent_id or exported.session_id, turn_index, identity):
                 continue  # aGiTrack already committed this turn, with its tokens and trace
             # Edits outside the repo (scratch files, plans) never map to a commit's paths.
             edits = [rel for rel in (bt._relativize(edit, bases) for edit in turn.edits) if rel is not None]
@@ -342,6 +348,7 @@ def _gather_turns(root: Path) -> list[_TurnRec]:
                     tokens=turn.tokens,
                     user_prompt=turn.user_prompt,
                     final_response=turn.final_response,
+                    agent_name=turn.agent_name,
                     queued_followups=list(turn.queued_followups),
                     session_id=exported.session_id,
                     reasoning_effort=turn.reasoning_effort,
@@ -423,13 +430,7 @@ def _annotation(turns: list[_TurnRec], repo_root: str | None = None) -> str:
     starts: list[int] = []
     ends: list[int] = []
     for turn in ordered:
-        if turn.user_prompt.strip():
-            trace.append({"role": "user", "content": turn.user_prompt})
-        for followup in turn.queued_followups:
-            if followup.strip():
-                trace.append({"role": "user", "content": followup})
-        if turn.final_response.strip():
-            trace.append({"role": "agent", "content": turn.final_response})
+        trace.extend(bt.turn_trace(turn))
         tokens.add(turn.tokens)
         backends[turn.backend] += 1
         if turn.model:
