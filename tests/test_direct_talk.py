@@ -139,11 +139,11 @@ def test_claude_messages_typed_into_a_subagent_are_turns_of_their_own(claude_rep
     session = export(_claude_thread(repo))
 
     (main,) = session.turns
-    assert [e.path.rsplit("/", 1)[-1] for e in main.edits] == ["alpha.txt"]  # what was delegated stays put
+    assert [Path(e.path).name for e in main.edits] == ["alpha.txt"]  # what was delegated stays put
     assert main.tokens.subagent_output == 10
     first, second = session.direct_turns
     assert (first.user_prompt, first.final_response) == ("also write beta", "Wrote both.")
-    assert [e.path.rsplit("/", 1)[-1] for e in first.edits] == ["beta.txt"]
+    assert [Path(e.path).name for e in first.edits] == ["beta.txt"]
     # The harness's wrapper around a message sent to a finished sub-agent is not the user's words.
     assert (second.user_prompt, second.final_response) == ("capital of France?", "Paris")
     assert {(t.agent_id, t.agent_name) for t in session.direct_turns} == {("s1", "Write alpha")}
