@@ -139,6 +139,12 @@ _MANUAL_SIGNAL_REL = ".agitrack/manual-commit-signal"
 # The metadata header both manual hooks grep for. `prepare-commit-msg` uses it to stay idempotent
 # (never fold twice); `post-commit` uses it to confirm the fold actually happened before it clears
 # the pending chain. They MUST agree — see the note in _POST_COMMIT_SCRIPT.
+#
+# Both send grep's output to /dev/null themselves instead of asking for `grep -q`. With Git for
+# Windows 2.56.1.windows.2, the output a hook inherits from a `git commit` run in a console cannot
+# be used, and grep then exits with an error although it matched (verified on the CI image, where
+# the same grep with an output of its own answered correctly). The post-commit hook read that as
+# "nothing was folded" and left the turns pending, to be folded into the next commit again.
 _METADATA_HEADER_LINE = "# aGiTrack Metadata"
 
 _PREPARE_COMMIT_MSG_SCRIPT = f"""#!/bin/sh
@@ -159,7 +165,7 @@ esac
 _root="$(git rev-parse --show-toplevel 2>/dev/null)" || _root="."
 _trailer="$_root/{_PENDING_TRAILER_REL}"
 # Idempotent: never append twice (the trailer carries its own metadata header).
-if [ -s "$_trailer" ] && ! grep -q '^{_METADATA_HEADER_LINE}$' "$1"; then
+if [ -s "$_trailer" ] && ! grep '^{_METADATA_HEADER_LINE}$' "$1" >/dev/null 2>&1; then
   printf '\n' >> "$1"
   cat "$_trailer" >> "$1"
 fi
@@ -194,7 +200,7 @@ _agitrack_cr="$(printf '\\r')"
 # with a turn still pending cleared the chain without the trailer ever landing anywhere. The
 # turn's trace and tokens were gone, silently and permanently. The two hooks have to reach the
 # SAME decision, and the commit's own message is the only honest evidence of what was folded.
-if ! git log -1 --format=%B 2>/dev/null | grep -q '^{_METADATA_HEADER_LINE}$'; then
+if ! git log -1 --format=%B 2>/dev/null | grep '^{_METADATA_HEADER_LINE}$' >/dev/null 2>&1; then
   _agitrack_chain "$@"
 fi
 if [ -f "$_reffile" ]; then

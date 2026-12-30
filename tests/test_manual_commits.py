@@ -556,6 +556,38 @@ def test_post_commit_hook_resets_refs_written_with_windows_line_endings(tmp_path
     assert repo.rev_parse("refs/agitrack/manual/other") == head  # every listed ref, not just the first
 
 
+def test_the_hooks_work_when_git_runs_in_a_console(tmp_path):
+    # Git for Windows 2.56.1.windows.2: the output a hook inherits from a `git commit` whose own
+    # output is NOT captured cannot be used, and `grep -q` then exits with an error although it
+    # matched. The post-commit hook read that as "nothing was folded", left the ref where it was,
+    # and the same turns folded into the next commit again. So nothing is captured here (the
+    # `_git` helper captures, which hid it), and the message already carries the trailer, so the
+    # prepare-commit-msg check has to see it too.
+    repo = _init_repo(tmp_path)
+    assert git_hooks.install_manual_commit_hooks(repo.repo / ".git" / "hooks")
+    trailer = build_manual_squash_trailer(agitrack_session_id="s", latent_bodies=[_agent_body("do x", 10)])
+    _setup_manual_ref_and_trailer(repo, trailer)
+
+    (tmp_path / "a.txt").write_text("one\nedit\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo.repo), "commit", "-aqm", "Mine\n\n" + trailer], check=True)
+
+    head = repo.rev_parse("HEAD")
+    assert repo.rev_parse("refs/agitrack/manual/s") == head
+    body = _git(repo, "log", "-1", "--format=%B")
+    assert body.count("# aGiTrack Metadata") == trailer.count("# aGiTrack Metadata")  # not folded twice
+
+
+def test_no_hook_asks_grep_to_be_quiet_with_its_own_flag(tmp_path):
+    # The same defect, caught on every platform rather than only on the Windows CI image.
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    assert git_hooks.install_manual_commit_hooks(hooks)
+    for name in ("prepare-commit-msg", "post-commit"):
+        code = [line for line in (hooks / name).read_text().splitlines() if not line.lstrip().startswith("#!")]
+        assert any("grep '^# aGiTrack Metadata$'" in line for line in code), name
+        assert not any("grep -q" in line for line in code), name
+
+
 def test_hook_read_files_are_written_with_lf_on_every_platform(tmp_path):
     # The files the sh hooks read must never carry CRLF: `manual-ref` a line at a time, and
     # `manual-pending-trailer` straight into the commit message.
